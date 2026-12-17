@@ -1,0 +1,285 @@
+#pragma once
+
+#include "canvas.hpp"
+#include "platform.hpp"
+#include "types.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace piko {
+
+struct ShellVisuals;
+
+struct AppState {
+    IslandMode mode = IslandMode::Idle;
+    IslandMode pre_game_hide_mode = IslandMode::Idle;
+    IslandMode pre_drag_mode = IslandMode::Idle;
+    bool hidden_by_game = false;
+
+    ExpandedTab active_tab = ExpandedTab::Home;
+    bool show_language_onboarding = false;
+    bool opened_by_keyboard = false;
+    bool was_compact_transition = false;
+    float tab_switch_fade = 1.0f;
+    bool clock_stopwatch_mode = false;
+
+    MascotMood mood = MascotMood::Idle;
+    SettingsTab settings_tab = SettingsTab::General;
+    Settings settings;
+
+    bool has_notch = false;
+    bool is_macos = true;
+    bool is_online = true;
+    float screen_w = 2048.0f;
+    float screen_h = 1280.0f;
+    bool hovered = false;
+    bool dragging_mascot = false;
+    bool dragging_accent = false;
+    bool file_drag_active = false;
+    int drag_item_count = 0;
+    double drop_flash_ttl = 0.0;
+    Point drag_start {};
+    Point drag_current {};
+    HitAction hovered_action = HitAction::None;
+    int hovered_param = 0;
+
+    int focused_text_field = 0;
+    // 0=none, 1=api_key, 2=ai_model, 3=weather_city, 4=piko_chat_input,
+    // 6=event_title, 7=event_time, 8=gmail_email, 9=gmail_app_password
+    bool text_input_explicit = false;
+    bool text_select_all = false;
+
+    MediaInfo media;
+    WeatherInfo weather;
+    FocusTimer focus;
+    Stopwatch stopwatch;
+    PikoChatContext chat;
+    std::vector<ChatSession> chat_sessions;
+    int active_chat_index = 0;
+    double caret_blink_sec = 0.0;
+    bool caret_visible = true;
+    MailSummary mail;
+
+    bool ai_testing = false;
+    bool ai_test_ok = false;
+    std::string ai_test_status;
+
+    std::vector<AppEntry> apps;
+    bool apps_loading = false;
+
+    std::vector<ClipItem> clips;
+    int clips_scroll = 0;
+    std::vector<TrayFileItem> tray_files;
+
+    std::vector<CalendarEvent> events;
+    int current_day = 17;
+    int current_month = 12;
+    int current_year = 2026;
+    int current_minute_of_day = 14 * 60 + 36;
+    int current_second = 0;
+    int selected_day = 17;
+    int week_offset_days = 0;
+    bool calendar_month_view = false;
+    bool calendar_adding_event = false;
+    std::string new_event_title;
+    std::string new_event_time = "15:00";
+
+    std::string clock_text = "14:36";
+    std::string date_text = "Thu 17 Dec";
+    std::string status_banner;
+    double banner_ttl = 0.0;
+    double transient_ttl = 0.0;
+    double dizzy_ttl = 0.0;
+    double wink_ttl = 0.0;
+    double hover_expand_delay = 0.0;
+    double hover_collapse_delay = 0.0;
+    double hover_reopen_cooldown = 0.0;
+    float home_looks_scroll_y = 0.0f;
+    float home_looks_max_scroll_y = 0.0f;
+
+    // Animation state
+    Spring width_spring;
+    Spring height_spring;
+    Spring radius_spring;
+    Spring hover_spring;
+    Spring glow_spring;
+    Spring eye_x_spring;
+    Spring eye_y_spring;
+    float spinner_angle = 0.0f;
+    double elapsed_anim_sec = 0.0;
+    double blink_timer = 2.8;
+    bool eyes_closed = false;
+    float glow_green_mix = 0.0f; // 0 = accent, 1 = emerald green
+
+    // Hotkey registration status (indexed by HotkeyId 1..5)
+    bool hotkey_bound[6] = {false, true, true, true, true, true};
+};
+
+class AppController {
+public:
+    static constexpr float kShadowPad = 28.0f;
+    static constexpr float kCompactShadowPad = 4.0f;
+
+    explicit AppController(Platform* platform);
+    ~AppController();
+
+    void init();
+    void shutdown();
+
+    bool on_tick(double dt);
+    void on_second_tick();
+    void render(Canvas& canvas, float view_w, float view_h);
+    ShellVisuals shell_visuals();
+    void render_expanded_content(Canvas& canvas, float view_w, float view_h);
+    void render_idle_content(Canvas& canvas, float view_w, float view_h);
+    void render_drop_content(Canvas& canvas, float view_w, float view_h);
+
+    void on_mouse_move(Point local_pt);
+    void on_mouse_leave();
+    void on_mouse_down(Point local_pt);
+    void on_mouse_up(Point local_pt, Point screen_pt);
+    void on_right_click(Point local_pt);
+    void on_outside_click();
+    void on_scroll(float delta_y);
+    void on_global_cursor(Point norm_dir);
+
+    void on_file_drag_enter(int count);
+    void on_file_drag_leave();
+    void on_files_dropped(const std::vector<std::string>& paths);
+
+    void on_key_char(const std::string& utf8_char);
+    void on_key_special(int key_code, bool cmd_or_ctrl);
+    void on_hotkey(HotkeyId id);
+
+    void on_media_update(const MediaInfo& info);
+
+    void toggle_expand(bool from_keyboard = false);
+    void toggle_hidden();
+    void open_settings();
+    void refresh_weather();
+    void refresh_gmail();
+    void refresh_apps();
+    void refresh_media(bool request_permission);
+
+    AppState snapshot();
+
+private:
+    Platform* platform_ = nullptr;
+    mutable std::mutex mu_;
+    AppState state_;
+    std::vector<HitRegion> hit_regions_;
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
+
+    uint64_t last_clip_seq_ = 0;
+    std::vector<double> poke_times_;
+    double elapsed_sec_ = 0.0;
+    double idle_pulse_acc_ = 0.0;
+    double media_cmd_refresh_ttl_ = 0.0;
+    int weather_tick_acc_ = 0;
+    int media_tick_acc_ = 0;
+    int gmail_tick_acc_ = 0;
+    int apps_tick_acc_ = 0;
+    int64_t last_gmail_fetch_epoch_ = 0;
+    double weather_city_debounce_ = 0.0;
+    std::string last_weather_city_fetched_;
+    Rect accent_spectrum_rect_ {};
+    bool settings_dirty_ = false;
+    bool shutting_down_ = false;
+    float env_w_ = 0.0f;
+    float env_h_ = 0.0f;
+    float active_shadow_pad_ = kShadowPad;
+    float last_view_w_ = 0.0f;
+    float last_view_h_ = 0.0f;
+    float last_expanded_w_ = 700.0f;
+    float last_expanded_h_ = 252.0f;
+    float clips_scroll_accum_ = 0.0f;
+    uint64_t next_chat_id_ = 2;
+    uint64_t capture_req_gen_ = 0;
+    bool was_geom_settled_ = true;
+    uint64_t next_artwork_id_ = 1;
+    std::string last_enrich_key_;
+    void recalc_targets_locked();
+    void ensure_chat_session_locked();
+    void sync_active_chat_to_session_locked();
+    void load_active_chat_from_session_locked();
+    ChatSession* find_chat_session_locked(uint64_t id);
+    void reset_caret_locked();
+    void update_clock_locked();
+    void update_focus_done_at_locked();
+    void sync_window_bounds(const AppState& snap);
+    void trigger_banner_locked(const std::string& msg, double ttl = 3.0);
+    void set_mode_locked(IslandMode m);
+    void push_clip_locked(const std::string& text);
+    void handle_hit_action(const HitRegion& hit);
+    void flush_settings_if_dirty();
+    void merge_discovered_apps_locked(const std::vector<AppEntry>& discovered);
+
+    void start_media_enrich_fetch(const MediaInfo& m);
+    void download_artwork_async(const std::string& track_key, const std::string& art_url);
+    void start_weather_fetch(const std::string& city);
+    void start_screen_qa_capture(Point screen_pt, bool from_keyboard = false);
+    void send_chat_request();
+    void test_ai_settings();
+    void send_gemini_with_fallback(
+        const std::string& api_key,
+        std::vector<ChatMessage> history,
+        std::string prompt,
+        std::string screenshot_b64,
+        bool is_test,
+        bool use_stream,
+        size_t attempt,
+        std::vector<std::string> candidates,
+        bool omit_thinking = false,
+        bool prev_was_perm = false,
+        uint64_t session_id = 0,
+        uint64_t req_gen = 0);
+    void refresh_hotkey_status_locked();
+};
+
+void compute_base_expanded_size(const AppState& s, float& out_w, float& out_h);
+float compute_expanded_scale(const AppState& s);
+void compute_max_expanded_envelope(const AppState& s, float& out_w, float& out_h);
+float top_offset_px_for_mode(int mode);
+float scale_factor_for_3step(int mode);
+float scale_factor_for_tab_4step(int mode);
+Color hsv_to_rgb_color(float h, float s, float v);
+uint32_t color_to_rgb24(Color c);
+void compute_target_geometry(const AppState& s, float& out_w, float& out_h, float& out_r);
+bool idle_music_active(const AppState& s);
+inline constexpr float kIdleActiveExtraW = 16.0f;
+std::string url_encode(const std::string& s);
+bool parse_open_meteo_forecast(
+    const std::string& body,
+    const std::string& city,
+    const std::string& country,
+    Language lang,
+    WeatherInfo& out);
+ClipItem classify_clip_text(const std::string& text, int64_t epoch);
+
+std::string default_model_for_provider(AiProvider p);
+std::string sanitize_single_line(const std::string& s, bool strip_all_spaces = false);
+std::string escape_imap_quoted(const std::string& s);
+int parse_imap_search_count(const std::string& response);
+std::vector<uint64_t> parse_imap_search_tail_ids(const std::string& response, size_t max_count);
+int parse_imap_exists_count(const std::string& response);
+std::string decode_rfc2047_header(const std::string& raw);
+std::vector<MailMessage> parse_imap_fetch_messages(const std::string& fetch_resp, size_t max_count = 10);
+std::string build_gmail_web_url(const std::string& account_email, const std::string& fragment);
+std::string build_gmail_message_url(const std::string& account_email, const MailMessage& msg);
+bool parse_browser_media_tab(const std::string& browser, const std::string& title, const std::string& url, MediaInfo& out);
+std::string extract_youtube_video_id(const std::string& url);
+std::string map_gmail_error_message(const std::string& raw, Language lang);
+std::string build_gemini_request_body(
+    const std::vector<ChatMessage>& history,
+    const std::string& prompt,
+    const std::string& screenshot_b64,
+    const std::string& model = "");
+bool parse_gemini_response(int status, const std::string& body, std::string& out_text, std::string& out_error);
+std::string parse_api_error_message(int status, const std::string& body, const std::string& transport_err);
+
+} // namespace piko

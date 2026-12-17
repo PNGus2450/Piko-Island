@@ -1,0 +1,46 @@
+name: Build Piko Island
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos:
+    strategy:
+      matrix:
+        os: [ macos-15-intel, macos-14 ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test macOS
+        run: ./build_macos.sh && ./package_macos_dmg.sh
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PikoIsland-${{ matrix.os }}
+          path: |
+            build/PikoIsland.app
+            build/PikoIsland-4.0.0-macOS.dmg
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build Windows
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+      - name: Build Windows Inno Setup installer
+        shell: cmd
+        run: |
+          iscc /DExePath=..\build\Release\piko-island.exe installer\piko_island.iss
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PikoIsland-windows-x64
+          path: |
+            build/Release/piko-island.exe
+            build/PikoIsland-Setup-4.0.0-Windows.exe

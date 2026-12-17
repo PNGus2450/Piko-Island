@@ -1,0 +1,48 @@
+# Build & bundle outputs
+build/
+build*/
+*.o
+*.obj
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.exe
+*.dmg
+*.app/
+
+# CMake / MSVC / IDE
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+Makefile
+compile_commands.json
+*.sln
+*.vcxproj*
+*.user
+.vs/
+.vscode/
+.idea/
+x64/
+Debug/
+Release/
+
+# OS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+desktop.ini
+
+# Local runtime config / secrets (never commit if placed in repo)
+.env
+.env.*
+config.json
+chats.json
+apps.json
+events.json
+runtime.json

@@ -76,6 +76,7 @@ if(APPLE)
         COMMENT "Ad-hoc signing PikoIsland.app"
     )
 elseif(WIN32)
+    enable_language(RC)
     add_executable(piko-island WIN32
         src/main.cpp
         src/platform/windows/win_platform.cpp
@@ -99,6 +100,8 @@ elseif(WIN32)
         comdlg32
     )
     if(MSVC)
+        target_compile_options(piko-island PRIVATE /utf-8)
+        target_compile_definitions(piko-island PRIVATE _CRT_SECURE_NO_WARNINGS)
         target_link_options(piko-island PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
     else()
         target_link_options(piko-island PRIVATE -mwindows)

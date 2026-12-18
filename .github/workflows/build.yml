@@ -38,10 +38,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Configure and build Windows
+        shell: cmd
         run: |
-          cmake -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --config Release
-          ctest --test-dir build -C Release --output-on-failure
+          cmake -B build -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build --config Release || exit /b 1
+          ctest --test-dir build -C Release --output-on-failure || exit /b 1
       - name: Build Windows Inno Setup installer
         shell: cmd
         run: |

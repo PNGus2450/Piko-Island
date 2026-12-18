@@ -1,5 +1,4 @@
 
-https://github.com/user-attachments/assets/470395d7-7be3-42be-b2b8-a9f1120a01f8
 <p align="center">
   <img src="assets/cover.png" alt="Piko Island — Dynamic Island for macOS & Windows" width="100%">
 </p>

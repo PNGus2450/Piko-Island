@@ -3,8 +3,17 @@ name: Build Piko Island
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'assets/**'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - 'assets/**'
+  workflow_dispatch:
 
 jobs:
   macos:
@@ -36,11 +45,20 @@ jobs:
       - name: Build Windows Inno Setup installer
         shell: cmd
         run: |
-          iscc /DExePath=..\build\Release\piko-island.exe installer\piko_island.iss
+          if exist build\Release\piko-island.exe (
+            set "EXE_PATH=..\build\Release\piko-island.exe"
+          ) else if exist build\piko-island.exe (
+            set "EXE_PATH=..\build\piko-island.exe"
+          ) else (
+            echo Error: piko-island.exe not found under build\
+            dir /s /b build\*.exe
+            exit /b 1
+          )
+          iscc /DExePath=%EXE_PATH% installer\piko_island.iss
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: PikoIsland-windows-x64
           path: |
-            build/Release/piko-island.exe
+            build/**/piko-island.exe
             build/PikoIsland-Setup-4.0.0-Windows.exe

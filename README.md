@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cover.png" alt="Piko Island — Dynamic Island for macOS & Windows" width="100%">
+</p>
+
 # Piko Island (v4.0.0)
 
 [English](#english) · [Türkçe](#türkçe)
@@ -28,6 +32,7 @@ Prebuilt installers are available on [GitHub Releases](https://github.com/PNGus2
 - **Windows (`Windows 10/11` x64):**
   1. Download and run `PikoIsland-Setup-4.0.0-Windows.exe`.
   2. If Windows SmartScreen appears for an unsigned installer, click **More info → Run anyway**.
+  - ▶ [Watch Windows installation & walkthrough video](assets/videos/exe_acma.mp4)
 
 ### Setup: Piko AI (API Key) & Gmail
 
@@ -36,6 +41,7 @@ Prebuilt installers are available on [GitHub Releases](https://github.com/PNGus2
 2. Choose your provider (**Gemini** is selected by default) and click **`Get key ↗`** to create an API key (e.g., in Google AI Studio for Gemini).
 3. Click the **`API Key:`** field, paste your key, click **`Save`**, and then **`Test`** to verify the connection.
 4. *(Your API key is stored locally on your device and is sent only to your selected AI provider.)*
+- ▶ [Watch Piko AI API Key setup video](assets/videos/ai_api.mp4)
 
 #### 2. Gmail (Primary Inbox — Read-Only IMAPS)
 1. Make sure **2-Step Verification** is enabled on your Google Account.
@@ -43,6 +49,7 @@ Prebuilt installers are available on [GitHub Releases](https://github.com/PNGus2
 3. Create an App Password (for example named `Piko Island`) and copy the 16-character password *(do not use your regular Gmail login password)*.
 4. Enter your address in **`Email:`**, paste the 16-character App Password (spaces are stripped automatically), and click **`Connect & Sync`**.
 5. *(Uses a read-only IMAPS connection; credentials stay local on your machine.)*
+- ▶ [Watch Gmail App Password setup video](assets/videos/mail.mp4)
 
 ### Features
 
@@ -106,6 +113,7 @@ Hazır kurulum dosyalarını [GitHub Releases](https://github.com/PNGus2450/Piko
 - **Windows (`Windows 10/11` x64):**
   1. `PikoIsland-Setup-4.0.0-Windows.exe` kurulum dosyasını indirip çalıştır.
   2. İmzasız kurulum uyarısı (Windows SmartScreen) çıkarsa **Ek bilgi → Yine de çalıştır** seçeneğine tıkla.
+  - ▶ [Windows kurulum ve kullanım videosunu izle](assets/videos/exe_acma.mp4)
 
 ### Kurulum Rehberi: Piko AI (API Anahtarı) ve Gmail
 
@@ -114,6 +122,7 @@ Hazır kurulum dosyalarını [GitHub Releases](https://github.com/PNGus2450/Piko
 2. Sağlayıcını seç (varsayılan **Gemini**'dir) ve sağ üstteki **`Anahtar al ↗`** bağlantısına tıklayarak API anahtarı oluştur (ör. Gemini için Google AI Studio'dan).
 3. **`API Key:`** kutusuna tıklayıp anahtarını yapıştır, **`Kaydet`** düğmesine bas ve ardından **`Test`** ile bağlantıyı doğrula.
 4. *(API anahtarın yalnızca cihazında yerel olarak saklanır ve sadece seçtiğin yapay zeka sağlayıcısına gönderilir.)*
+- ▶ [Piko AI API anahtarı kurulum videosunu izle](assets/videos/ai_api.mp4)
 
 #### 2. Gmail (Birincil Gelen Kutusu — Salt Okunur IMAPS) Bağlama
 1. Google hesabında **2 Adımlı Doğrulama**'nın açık olduğundan emin ol.
@@ -121,6 +130,7 @@ Hazır kurulum dosyalarını [GitHub Releases](https://github.com/PNGus2450/Piko
 3. Yeni bir uygulama şifresi oluştur (ör. `Piko Island`) ve verilen 16 haneli kodu kopyala *(normal Gmail hesap şifrenle giriş yapılmaz)*.
 4. **`E-posta:`** alanına Gmail adresini, altındaki şifre alanına 16 haneli uygulama şifreni yapıştır (boşluklar otomatik temizlenir) ve **`Bağlan ve Eşitle`** düğmesine bas.
 5. *(Yalnızca salt okunur IMAPS bağlantısı kullanır; bilgilerin sadece kendi bilgisayarında saklanır.)*
+- ▶ [Gmail uygulama şifresi kurulum videosunu izle](assets/videos/mail.mp4)
 
 ### Özellikler
 

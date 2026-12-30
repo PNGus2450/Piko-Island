@@ -19,7 +19,7 @@ if %errorlevel% neq 0 (
 
 where cl >nul 2>nul
 if %errorlevel%==0 (
-    echo Building Piko Island v4.0.0 with MSVC cl.exe...
+    echo Building Piko Island v5.0 with MSVC cl.exe...
     set RES_OBJ=
     where rc >nul 2>nul
     if %errorlevel%==0 (
@@ -31,6 +31,7 @@ if %errorlevel%==0 (
     cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /Isrc ^
         src\main.cpp ^
         src\core\config.cpp ^
+        src\core\file_share.cpp ^
         src\core\i18n.cpp ^
         src\core\ipc.cpp ^
         src\core\app.cpp ^
@@ -40,12 +41,13 @@ if %errorlevel%==0 (
         !RES_OBJ! ^
         /Fe:build\piko-island.exe ^
         /link /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup ^
-        d2d1.lib dwrite.lib windowscodecs.lib winhttp.lib ws2_32.lib winmm.lib shell32.lib user32.lib gdi32.lib advapi32.lib ole32.lib bcrypt.lib crypt32.lib comdlg32.lib
+        d2d1.lib d3d11.lib dxgi.lib dwrite.lib windowscodecs.lib winhttp.lib ws2_32.lib winmm.lib shell32.lib user32.lib gdi32.lib advapi32.lib ole32.lib bcrypt.lib crypt32.lib comdlg32.lib
     if %errorlevel% neq 0 goto :fail
 
     cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /Isrc ^
         tests\test_core.cpp ^
         src\core\config.cpp ^
+        src\core\file_share.cpp ^
         src\core\i18n.cpp ^
         src\core\ipc.cpp ^
         src\core\app.cpp ^
@@ -67,7 +69,7 @@ if %errorlevel%==0 (
 
 where cmake >nul 2>nul
 if %errorlevel%==0 (
-    echo Building Piko Island v4.0.0 with CMake...
+    echo Building Piko Island v5.0 with CMake...
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     if %errorlevel% neq 0 goto :fail
     cmake --build build --config Release

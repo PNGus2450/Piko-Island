@@ -1,6 +1,7 @@
 #pragma once
 
 #include "canvas.hpp"
+#include "file_share.hpp"
 #include "platform.hpp"
 #include "types.hpp"
 
@@ -9,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace piko {
@@ -39,7 +41,6 @@ struct AppState {
     float screen_h = 1280.0f;
     bool hovered = false;
     bool dragging_mascot = false;
-    bool dragging_accent = false;
     bool file_drag_active = false;
     int drag_item_count = 0;
     double drop_flash_ttl = 0.0;
@@ -56,6 +57,7 @@ struct AppState {
 
     MediaInfo media;
     WeatherInfo weather;
+    HardwareStats hw;
     FocusTimer focus;
     Stopwatch stopwatch;
     PikoChatContext chat;
@@ -64,6 +66,12 @@ struct AppState {
     double caret_blink_sec = 0.0;
     bool caret_visible = true;
     MailSummary mail;
+    bool mail_alert_active = false;
+    double mail_alert_ttl = 0.0;
+    double mail_alert_duration = 8.0;
+    MailMessage mail_alert_msg{};
+    IslandMode pre_mail_alert_mode = IslandMode::Idle;
+    int mail_alert_extra_count = 0;
 
     bool ai_testing = false;
     bool ai_test_ok = false;
@@ -74,7 +82,7 @@ struct AppState {
 
     std::vector<ClipItem> clips;
     int clips_scroll = 0;
-    std::vector<TrayFileItem> tray_files;
+    TrayShareState tray;
 
     std::vector<CalendarEvent> events;
     int current_day = 17;
@@ -82,6 +90,7 @@ struct AppState {
     int current_year = 2026;
     int current_minute_of_day = 14 * 60 + 36;
     int current_second = 0;
+    double current_second_smooth = 0.0;
     int selected_day = 17;
     int week_offset_days = 0;
     bool calendar_month_view = false;
@@ -102,6 +111,28 @@ struct AppState {
     float home_looks_scroll_y = 0.0f;
     float home_looks_max_scroll_y = 0.0f;
 
+    // Interactive UI state (dropdowns, sliders, dock drag-reorder, shortcut recorder & modal)
+    bool lang_dropdown_open = false;
+    int open_size_dropdown = -1; // -1: none, 100: compact width, 101: compact height, 0..11: tab index
+    bool dock_reorder_mode = false;
+    bool dragging_dock_tab = false;
+    int drag_dock_slot = -1;
+    float drag_dock_x = 0.0f;
+    bool dragging_music_slider = false;
+    float music_drag_frac = 0.0f;
+    bool dragging_volume_slider = false;
+    float system_volume = 0.5f;
+    bool system_muted = false;
+    bool system_volume_valid = false;
+    bool dragging_top_offset_slider = false;
+    ExpandedTab hover_target_tab = ExpandedTab::Home;
+    bool hovering_split_music = false;
+
+    int recording_hotkey_id = 0; // 0 = idle, 1..5 = recording HotkeyId
+    bool confirm_hotkey_open = false;
+    int confirm_hotkey_id = 0;
+    HotkeyBinding confirm_hotkey_binding{};
+
     // Animation state
     Spring width_spring;
     Spring height_spring;
@@ -110,6 +141,13 @@ struct AppState {
     Spring glow_spring;
     Spring eye_x_spring;
     Spring eye_y_spring;
+    Spring music_thumb_spring;
+    Spring volume_spring;
+    Spring top_offset_spring;
+    Spring dock_pill_x_spring;
+    Spring dock_pill_w_spring;
+    bool dock_pill_initialized = false;
+    Spring settings_pill_y_spring;
     float spinner_angle = 0.0f;
     double elapsed_anim_sec = 0.0;
     double blink_timer = 2.8;
@@ -155,6 +193,9 @@ public:
     void on_key_char(const std::string& utf8_char);
     void on_key_special(int key_code, bool cmd_or_ctrl);
     void on_hotkey(HotkeyId id);
+    bool is_recording_hotkey() const;
+    void on_hotkey_record_key(uint32_t mods, uint32_t vk);
+    void on_gmail_idle_signal(const std::string& raw_fetch = "");
 
     void on_media_update(const MediaInfo& info);
 
@@ -180,14 +221,22 @@ private:
     double elapsed_sec_ = 0.0;
     double idle_pulse_acc_ = 0.0;
     double media_cmd_refresh_ttl_ = 0.0;
+    double media_seek_lock_ttl_ = 0.0;
     int weather_tick_acc_ = 0;
     int media_tick_acc_ = 0;
     int gmail_tick_acc_ = 0;
     int apps_tick_acc_ = 0;
     int64_t last_gmail_fetch_epoch_ = 0;
+    bool gmail_baseline_ready_ = false;
+    bool gmail_pending_refresh_ = false;
+    std::string last_seen_mail_key_;
+    std::unordered_set<std::string> seen_mail_keys_;
+    int last_seen_unread_count_ = -1;
+    std::string last_seen_mail_account_;
+    float drag_dock_centers_[10] = {};
+    bool drag_dock_centers_valid_ = false;
     double weather_city_debounce_ = 0.0;
     std::string last_weather_city_fetched_;
-    Rect accent_spectrum_rect_ {};
     bool settings_dirty_ = false;
     bool shutting_down_ = false;
     float env_w_ = 0.0f;
@@ -195,15 +244,20 @@ private:
     float active_shadow_pad_ = kShadowPad;
     float last_view_w_ = 0.0f;
     float last_view_h_ = 0.0f;
-    float last_expanded_w_ = 700.0f;
-    float last_expanded_h_ = 252.0f;
+    float last_expanded_w_ = 740.0f;
+    float last_expanded_h_ = 286.0f;
     float clips_scroll_accum_ = 0.0f;
     uint64_t next_chat_id_ = 2;
     uint64_t capture_req_gen_ = 0;
+    uint64_t gmail_req_gen_ = 0;
     bool was_geom_settled_ = true;
     uint64_t next_artwork_id_ = 1;
     std::string last_enrich_key_;
+    FileShareServer file_share_;
     void recalc_targets_locked();
+    void load_tray_file_locked(const std::string& path);
+    bool start_tray_qr_server_locked();
+    void stop_tray_qr_server_locked();
     void ensure_chat_session_locked();
     void sync_active_chat_to_session_locked();
     void load_active_chat_from_session_locked();
@@ -238,6 +292,8 @@ private:
         bool prev_was_perm = false,
         uint64_t session_id = 0,
         uint64_t req_gen = 0);
+    void start_tray_internet_upload(const std::string& file_path);
+    void sync_gmail_idle_watcher();
     void refresh_hotkey_status_locked();
 };
 
@@ -245,12 +301,17 @@ void compute_base_expanded_size(const AppState& s, float& out_w, float& out_h);
 float compute_expanded_scale(const AppState& s);
 void compute_max_expanded_envelope(const AppState& s, float& out_w, float& out_h);
 float top_offset_px_for_mode(int mode);
+float top_offset_px_for_settings(const Settings& s);
 float scale_factor_for_3step(int mode);
+float scale_factor_for_idle_y(int mode);
 float scale_factor_for_tab_4step(int mode);
-Color hsv_to_rgb_color(float h, float s, float v);
-uint32_t color_to_rgb24(Color c);
 void compute_target_geometry(const AppState& s, float& out_w, float& out_h, float& out_r);
 bool idle_music_active(const AppState& s);
+bool idle_split_music_active(const AppState& s);
+bool hw_island_active(const AppState& s);
+float compute_hw_pill_width(const AppState& s);
+HotkeyBinding effective_hotkey_binding(const Settings& s, int hotkey_id_1based, bool is_macos);
+std::string format_hotkey_binding(const HotkeyBinding& hk, int hotkey_id_1based, bool is_macos);
 inline constexpr float kIdleActiveExtraW = 16.0f;
 std::string url_encode(const std::string& s);
 bool parse_open_meteo_forecast(

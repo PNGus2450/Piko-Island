@@ -58,20 +58,6 @@ std::string first_utf8_glyph_upper(const std::string& s) {
     return g;
 }
 
-Color avatar_color_for_sender(const std::string& s) {
-    static const Color kPal[6] = {
-        Color::rgba(59, 130, 246),
-        Color::rgba(139, 92, 246),
-        Color::rgba(16, 185, 129),
-        Color::rgba(245, 158, 11),
-        Color::rgba(236, 72, 153),
-        Color::rgba(14, 165, 233),
-    };
-    unsigned h = 2166136261u;
-    for (unsigned char c : s) h = (h ^ c) * 16777619u;
-    return kPal[h % 6];
-}
-
 std::string format_mail_time(int64_t epoch, Language lang) {
     if (epoch <= 0) return "";
     std::time_t now_t = std::time(nullptr);
@@ -110,45 +96,100 @@ static std::string weather_desc(int code, Language lang) {
 
 void draw_tab_music(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
 
-    Rect card{content.x, content.y + 4.0f, content.w, content.h - 10.0f};
-    c.fill_rounded_rect(card, 16, 16, 16, 16, tp.card);
-    c.fill_radial_glow({card.x + 92.0f, card.y + card.h * 0.5f}, 185.0f,
-                       tp.c_pink.with_alpha(tp.is_light ? 0.14f : 0.22f), Color{0, 0, 0, 0});
-    c.stroke_rounded_rect(card, 16, 16, 16, 16, tp.border, 1.0f);
+    Rect card{content.x, content.y + 2.0f, content.w, content.h - 4.0f};
+    draw_glass_card(c, card, 16.0f, false, (s.media.active && s.media.playing));
 
-    float art_sz = std::min(154.0f, card.h - 28.0f);
+    float art_sz = std::min(148.0f, card.h - 28.0f);
     Rect art{card.x + 18.0f, card.y + (card.h - art_sz) * 0.5f, art_sz, art_sz};
     c.fill_rounded_rect_linear_gradient(
         art, 16, 16, 16, 16,
         {art.x, art.y}, {art.x + art.w, art.y + art.h},
-        Color::rgba(244, 128, 110), Color::rgba(104, 72, 200));
+        Color::rgba(255, 255, 255, 0.14f), Color::rgba(255, 255, 255, 0.03f));
     if (s.media.active && s.media.artwork_id != 0 && s.media.artwork_bytes && !s.media.artwork_bytes->empty()) {
         c.draw_image_data(s.media.artwork_id, s.media.artwork_bytes->data(), s.media.artwork_bytes->size(), art, 16.0f);
     } else {
-        draw_nav_icon(c, ExpandedTab::Music, {art.x + art.w * 0.5f, art.y + art.h * 0.5f}, 36.0f,
-                      Color::rgba(255, 255, 255, 0.85f));
+        Point ac{art.x + art.w * 0.5f, art.y + art.h * 0.5f};
+        c.stroke_circle(ac, art_sz * 0.36f, Color::rgba(255, 255, 255, 0.16f), 1.0f);
+        c.stroke_circle(ac, art_sz * 0.24f, Color::rgba(255, 255, 255, 0.12f), 1.0f);
+        draw_nav_icon(c, ExpandedTab::Music, ac, 34.0f, tp.hi);
     }
     c.stroke_rounded_rect(art, 16, 16, 16, 16, tp.border_strong, 1.0f);
 
-    float rx = art.x + art.w + 26.0f;
+    float rx = art.x + art.w + 22.0f;
     float rw = card.x + card.w - rx - 18.0f;
+
+    // Corner-anchored bottom-right Volume Control Glass Capsule (shared across active & idle states)
+    const float ctrl_cy = card.y + card.h - 33.0f;
+    const float tbar_w = 244.0f;
+    const float gap_tv = 12.0f;
+    const float right_edge = card.x + card.w - 12.0f;
+    const float vbar_w = std::min(182.0f, std::max(126.0f, (right_edge - rx) - tbar_w - gap_tv));
+    Rect vbar{right_edge - vbar_w, ctrl_cy - 22.0f, vbar_w, 44.0f};
+
+    auto draw_volume_capsule = [&]() {
+        float raw_v = s.system_muted ? 0.0f : std::max(0.0f, std::min(1.0f, s.system_volume));
+        float v_frac = (s.dragging_volume_slider || std::fabs(s.volume_spring.velocity) > 0.0008f)
+                           ? std::max(0.0f, std::min(1.0f, s.volume_spring.value))
+                           : raw_v;
+        bool is_muted = s.system_muted || (raw_v <= 0.005f);
+        bool mute_hov = (s.hovered_action == HitAction::VolumeToggleMute);
+        bool track_hot = s.dragging_volume_slider || (s.hovered_action == HitAction::VolumeSliderTrack);
+
+        c.fill_rounded_rect(vbar, 22.0f, 22.0f, 22.0f, 22.0f, tp.input_bg);
+        c.stroke_rounded_rect(vbar, 22.0f, 22.0f, 22.0f, 22.0f,
+                              (track_hot || mute_hov) ? tp.border_strong : tp.border, 1.0f);
+
+        Rect r_mute{vbar.x + 7.0f, ctrl_cy - 14.0f, 28.0f, 28.0f};
+        if (mute_hov) {
+            c.fill_circle({r_mute.x + 14.0f, ctrl_cy}, 13.0f, tp.pill_bg);
+        }
+        draw_icon_volume(c, {r_mute.x + 14.0f, ctrl_cy}, 14.0f, v_frac, is_muted,
+                         is_muted ? tp.muted : (mute_hov ? tp.hi : tp.text));
+        add_hit(out_hits, r_mute, HitAction::VolumeToggleMute, 0);
+
+        float vtx = vbar.x + 39.0f;
+        float vtw = std::max(32.0f, (vbar.x + vbar.w - 43.0f) - vtx);
+        Rect vtrack{vtx, ctrl_cy - 2.25f, vtw, 4.5f};
+        c.fill_rounded_rect(vtrack, 2.25f, 2.25f, 2.25f, 2.25f, tp.slider_track);
+        c.stroke_rounded_rect(vtrack, 2.25f, 2.25f, 2.25f, 2.25f, tp.border, 0.75f);
+        if (v_frac > 0.004f) {
+            c.fill_rounded_rect(Rect{vtrack.x, vtrack.y, std::max(4.5f, vtrack.w * v_frac), vtrack.h},
+                                2.25f, 2.25f, 2.25f, 2.25f, tp.slider_fill);
+        }
+        float vkx = vtrack.x + vtrack.w * v_frac;
+        if (track_hot) {
+            c.fill_circle({vkx, ctrl_cy}, s.dragging_volume_slider ? 9.5f : 7.8f, tp.text.with_alpha(0.16f));
+        }
+        float vr = s.dragging_volume_slider ? 6.6f : (track_hot ? 6.0f : 5.4f);
+        c.fill_circle({vkx, ctrl_cy}, vr, tp.slider_thumb);
+        c.stroke_circle({vkx, ctrl_cy}, vr, tp.is_light ? Color::rgba(255, 255, 255, 0.40f) : Color::rgba(0, 0, 0, 0.24f), 0.8f);
+        add_hit(out_hits, Rect{vtrack.x, vbar.y + 4.0f, vtrack.w, vbar.h - 8.0f},
+                HitAction::VolumeSliderTrack, 0);
+
+        int vpct = is_muted ? 0 : std::max(0, std::min(100, static_cast<int>(std::lround(v_frac * 100.0f))));
+        draw_text_vcenter(c, std::to_string(vpct) + "%",
+                          Rect{vbar.x + vbar.w - 39.0f, vbar.y, 29.0f, vbar.h},
+                          9.4f, FontWeight::SemiBold, true,
+                          s.dragging_volume_slider ? tp.text : (is_muted ? tp.dim : tp.muted),
+                          TextAlign::Right);
+    };
 
     if (!s.media.active || s.media.title.empty()) {
         draw_text_vcenter(c, tr_text(lang, "Nothing playing", "Çalan şarkı yok"),
-                          Rect{rx, card.y + card.h * 0.5f - 28.0f, rw, 24.0f}, 17.0f, FontWeight::SemiBold, false, tp.text);
+                          Rect{rx, card.y + card.h * 0.5f - 34.0f, rw, 24.0f}, 17.5f, FontWeight::SemiBold, false, tp.text);
         draw_text_vcenter(c, tr_text(lang, "Play music in Spotify, Apple Music, or a browser",
                                      "Spotify, Apple Music veya tarayıcıdan bir parça açın"),
-                          Rect{rx, card.y + card.h * 0.5f + 2.0f, rw, 20.0f}, 12.0f, FontWeight::Regular, false, tp.muted);
+                          Rect{rx, card.y + card.h * 0.5f - 4.0f, rw, 20.0f}, 12.0f, FontWeight::Regular, false, tp.muted);
 
         if (!s.media.needs_permission_app.empty()) {
             std::string pmsg = s.media.permission_denied
                                    ? (s.media.needs_permission_app + " " + tr_text(lang, "automation permission blocked", "otomasyon izni kapalı"))
                                    : (tr_text(lang, "Allow access to ", "Erişim izni verin: ") + s.media.needs_permission_app);
-            draw_text_vcenter(c, pmsg, Rect{rx, card.y + card.h * 0.5f + 28.0f, rw, 18.0f}, 11.0f, FontWeight::Medium, false, tp.c_amber);
+            draw_text_vcenter(c, pmsg, Rect{rx, card.y + card.h * 0.5f + 22.0f, rw, 18.0f}, 11.0f, FontWeight::Medium, false, tp.mid);
 
-            Rect r_perm{rx, card.y + card.h * 0.5f + 50.0f, 176.0f, 26.0f};
+            Rect r_perm{rx, card.y + card.h * 0.5f + 44.0f, 176.0f, 26.0f};
             if (s.media.permission_denied) {
                 draw_pill_btn(c, r_perm, tr_text(lang, "Open Privacy Settings", "Gizlilik Ayarlarını Aç"),
                               tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 10.5f);
@@ -159,84 +200,145 @@ void draw_tab_music(Canvas& c, const AppState& s, Rect content, std::vector<HitR
                 add_hit(out_hits, r_perm, HitAction::MediaRequestPermission);
             }
         }
+        draw_volume_capsule();
         return;
     }
 
-    float title_h = std::max(26.0f, std::min(54.0f, c.measure_text_height(s.media.title, rw, 21.0f, FontWeight::Bold, false)));
-    bool has_artist = !s.media.artist.empty();
-    bool has_player = !s.media.player.empty();
-    float block_h = title_h + (has_artist ? 28.0f : 0.0f) + (has_player ? 34.0f : 0.0f);
-    float y0 = card.y + (card.h - block_h) * 0.5f;
-
-    c.draw_text(s.media.title, Rect{rx, y0, rw, title_h + 6.0f}, 21.0f, FontWeight::Bold, false, tp.text, TextAlign::Left, true);
-    float cur_y = y0 + title_h + 6.0f;
-
-    if (has_artist) {
-        draw_text_vcenter(c, s.media.artist, Rect{rx, cur_y, rw, 22.0f}, 14.5f, FontWeight::Medium, false, tp.muted);
-        cur_y += 28.0f;
+    // Monochrome Source Badge
+    float badge_w = 0.0f;
+    if (!s.media.player.empty()) {
+        badge_w = std::min(146.0f, std::max(74.0f, c.measure_text_width(s.media.player, 10.0f, FontWeight::SemiBold, false) + 32.0f));
+        Rect r_src{card.x + card.w - badge_w - 16.0f, card.y + 18.0f, badge_w, 22.0f};
+        c.fill_rounded_rect(r_src, 11.0f, 11.0f, 11.0f, 11.0f, tp.pill_bg);
+        c.stroke_rounded_rect(r_src, 11.0f, 11.0f, 11.0f, 11.0f, tp.border, 1.0f);
+        c.fill_circle({r_src.x + 11.0f, r_src.y + 11.0f}, 3.0f, s.media.playing ? tp.hi : tp.soft);
+        draw_text_vcenter(c, s.media.player, Rect{r_src.x + 19.0f, r_src.y, r_src.w - 25.0f, r_src.h},
+                          10.0f, FontWeight::SemiBold, false, tp.text);
     }
 
-    if (has_player) {
-        Color src_dot = tp.c_purple;
-        if (s.media.player.find("Spotify") != std::string::npos) src_dot = tp.c_green;
-        else if (s.media.player.find("Music") != std::string::npos) src_dot = tp.c_pink;
-        else if (s.media.is_browser) src_dot = tp.c_cyan;
-        float pw = std::min(rw, std::max(84.0f, c.measure_text_width(s.media.player, 11.0f, FontWeight::SemiBold, false) + 36.0f));
-        Rect r_src{rx, cur_y + 2.0f, pw, 26.0f};
-        c.fill_rounded_rect(r_src, 13.0f, 13.0f, 13.0f, 13.0f, tp.pill_bg);
-        c.stroke_rounded_rect(r_src, 13.0f, 13.0f, 13.0f, 13.0f, tp.border, 1.0f);
-        c.fill_circle({r_src.x + 13.0f, r_src.y + 13.0f}, 3.5f, src_dot);
-        draw_text_vcenter(c, s.media.player, Rect{r_src.x + 22.0f, r_src.y, r_src.w - 30.0f, r_src.h},
-                          11.0f, FontWeight::SemiBold, false, tp.text);
+    float title_w = (badge_w > 0.0f) ? std::max(120.0f, rw - badge_w - 10.0f) : rw;
+    draw_text_vcenter(c, s.media.title, Rect{rx, card.y + 16.0f, title_w, 24.0f}, 18.0f, FontWeight::Bold, false, tp.text);
+    if (!s.media.artist.empty()) {
+        draw_text_vcenter(c, s.media.artist, Rect{rx, card.y + 42.0f, rw, 18.0f}, 13.0f, FontWeight::Medium, false, tp.muted);
+    }
+
+    // Smooth Draggable Timeline Scrubber (matches reference slider)
+    float prog_y = card.y + card.h - 78.0f;
+    float raw_frac = (s.media.duration_sec > 1.0)
+                         ? std::max(0.0f, std::min(1.0f, static_cast<float>(s.media.elapsed_sec / s.media.duration_sec)))
+                         : 0.0f;
+    float frac = raw_frac;
+    if (s.media.duration_sec > 1.0) {
+        if (s.dragging_music_slider || std::fabs(s.music_thumb_spring.velocity) > 0.0008f) {
+            frac = std::max(0.0f, std::min(1.0f, s.music_thumb_spring.value));
+        }
+    }
+    double shown_elapsed = (s.media.duration_sec > 1.0)
+                               ? (static_cast<double>(frac) * s.media.duration_sec)
+                               : std::max(0.0, s.media.elapsed_sec);
+    std::string el_str = format_mmss(static_cast<int>(std::max(0.0, shown_elapsed)));
+    std::string dur_str = (s.media.duration_sec > 1.0)
+                              ? format_mmss(static_cast<int>(s.media.duration_sec))
+                              : "--:--";
+    draw_text_vcenter(c, el_str, Rect{rx, prog_y - 7.0f, 40.0f, 16.0f}, 10.0f, FontWeight::SemiBold, true, tp.muted);
+    draw_text_vcenter(c, dur_str, Rect{rx + rw - 40.0f, prog_y - 7.0f, 40.0f, 16.0f}, 10.0f, FontWeight::SemiBold, true, tp.muted, TextAlign::Right);
+
+    Rect track{rx + 46.0f, prog_y, std::max(40.0f, rw - 92.0f), 4.5f};
+    c.fill_rounded_rect(track, 2.25f, 2.25f, 2.25f, 2.25f, tp.slider_track);
+    c.stroke_rounded_rect(track, 2.25f, 2.25f, 2.25f, 2.25f, tp.border, 0.75f);
+    if (frac > 0.003f) {
+        c.fill_rounded_rect(Rect{track.x, track.y, std::max(4.5f, track.w * frac), track.h},
+                            2.25f, 2.25f, 2.25f, 2.25f, tp.slider_fill);
+    }
+    if (s.media.duration_sec > 1.0) {
+        float kx = track.x + track.w * frac;
+        float ky = track.y + track.h * 0.5f;
+        bool thumb_hot = s.dragging_music_slider || (s.hovered_action == HitAction::MediaSeekTrack);
+        if (thumb_hot) {
+            c.fill_circle({kx, ky}, s.dragging_music_slider ? 10.5f : 8.5f, tp.text.with_alpha(0.16f));
+        }
+        float thumb_r = s.dragging_music_slider ? 7.2f : (thumb_hot ? 6.6f : 6.0f);
+        c.fill_circle({kx, ky}, thumb_r, tp.slider_thumb);
+        c.stroke_circle({kx, ky}, thumb_r, tp.is_light ? Color::rgba(255, 255, 255, 0.40f) : Color::rgba(0, 0, 0, 0.24f), 0.8f);
+        add_hit(out_hits, Rect{track.x - 8.0f, track.y - 11.0f, track.w + 16.0f, 26.0f},
+                HitAction::MediaSeekTrack, 0);
+    }
+
+    // Unified Transport Bar (Prev | -10s | Play/Pause | +10s | Next) + Right Corner Volume Capsule
+    float tbar_avail = std::max(tbar_w, (vbar.x - gap_tv) - rx);
+    float cx = rx + tbar_avail * 0.5f;
+    Rect tbar{cx - tbar_w * 0.5f, ctrl_cy - 22.0f, tbar_w, 44.0f};
+    c.fill_rounded_rect(tbar, 22.0f, 22.0f, 22.0f, 22.0f, tp.input_bg);
+    c.stroke_rounded_rect(tbar, 22.0f, 22.0f, 22.0f, 22.0f, tp.border, 1.0f);
+
+    Rect r_play{cx - 19.0f, ctrl_cy - 19.0f, 38.0f, 38.0f};
+    c.fill_circle({cx, ctrl_cy}, 19.0f, tp.pill_active_bg);
+    if (s.media.playing) {
+        draw_icon_pause(c, {cx, ctrl_cy}, 14.0f, tp.pill_active_text);
+    } else {
+        draw_icon_play(c, {cx + 1.5f, ctrl_cy}, 14.0f, tp.pill_active_text);
+    }
+    add_hit(out_hits, r_play, HitAction::MediaPlayPause);
+
+    Rect r_sb{cx - 72.0f, ctrl_cy - 14.0f, 42.0f, 28.0f};
+    draw_pill_btn(c, r_sb, "-10s", tp.pill_bg, tp.border, tp.text, 10.0f, FontWeight::SemiBold);
+    add_hit(out_hits, r_sb, HitAction::MediaSeekBack);
+
+    Rect r_sf{cx + 30.0f, ctrl_cy - 14.0f, 42.0f, 28.0f};
+    draw_pill_btn(c, r_sf, "+10s", tp.pill_bg, tp.border, tp.text, 10.0f, FontWeight::SemiBold);
+    add_hit(out_hits, r_sf, HitAction::MediaSeekForward);
+
+    Rect r_prev{cx - 114.0f, ctrl_cy - 14.0f, 34.0f, 28.0f};
+    c.fill_rounded_rect(r_prev, 14, 14, 14, 14, tp.pill_bg);
+    c.stroke_rounded_rect(r_prev, 14, 14, 14, 14, tp.border, 1.0f);
+    draw_icon_prev(c, {r_prev.x + 17.0f, ctrl_cy}, 11.0f, tp.text);
+    add_hit(out_hits, r_prev, HitAction::MediaPrev);
+
+    Rect r_next{cx + 80.0f, ctrl_cy - 14.0f, 34.0f, 28.0f};
+    c.fill_rounded_rect(r_next, 14, 14, 14, 14, tp.pill_bg);
+    c.stroke_rounded_rect(r_next, 14, 14, 14, 14, tp.border, 1.0f);
+    draw_icon_next(c, {r_next.x + 17.0f, ctrl_cy}, 11.0f, tp.text);
+    add_hit(out_hits, r_next, HitAction::MediaNext);
+
+    draw_volume_capsule();
+
+    if (!s.media.control_error.empty()) {
+        draw_text_vcenter(c, s.media.control_error, Rect{rx, card.y + 62.0f, rw, 15.0f}, 9.5f, FontWeight::Medium, false, tp.mid);
+    } else if (s.media.control_needs_accessibility && s.is_macos) {
+        Rect r_ax{rx, card.y + 61.0f, 200.0f, 17.0f};
+        draw_text_vcenter(c, tr_text(lang, "Enable Accessibility for media keys →", "Medya tuşları için Erişilebilirlik izni →"),
+                          r_ax, 9.5f, FontWeight::Medium, false, tp.mid);
+        add_hit(out_hits, r_ax, HitAction::MediaRequestAccessibility);
     }
 }
 
 static std::string short_piko_provider_label(const AppState& s) {
     if (s.settings.ai_provider == AiProvider::OpenAI) return "via OpenAI";
     if (s.settings.ai_provider == AiProvider::Anthropic) return "via Claude";
-    if (!s.chat.active_model_label.empty()) return "via " + s.chat.active_model_label;
-    const std::string& m = s.settings.ai_model;
-    if (m == "gemini-4-hydrogen") return "via Hydrogen 4";
-    if (m == "gemini-4-carbon") return "via Carbon 4";
-    if (m == "gemini-4-neon") return "via Neon 4";
-    if (m == "gemini-3.5-flash-lite") return "via 3.5-lite";
-    if (m == "gemini-3.1-flash-lite") return "via 3.1-lite";
-    if (m == "gemini-flash-lite-latest") return "via Lite";
-    return "via Gemini";
+    return "via 3.5 Flash-Lite";
 }
 
 void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits, DrawMetrics* out_metrics) {
     if (out_metrics) out_metrics->chat_max_scroll = 0.0f;
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
-    Color accent = resolve_accent_color(s.settings);
-    bool neutral = is_neutral_accent(s.settings);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
 
     bool show_tabs = (s.chat_sessions.size() > 1 || !s.chat.messages.empty());
-    draw_text_vcenter(c, "Piko", Rect{content.x, content.y, 44.0f, 22.0f}, 13.5f, FontWeight::SemiBold, false, white);
     if (!show_tabs && s.chat.messages.empty()) {
         draw_text_vcenter(c, tr_text(lang, "What can I do for you?", "Senin için ne yapabilirim?"),
-                          Rect{content.x + 48.0f, content.y, 260.0f, 22.0f}, 11.5f, FontWeight::Regular, false, muted);
-    } else if (!s.chat.messages.empty()) {
-        draw_eye_disc(c, {content.x + content.w * 0.5f, content.y + 11.0f}, 22.0f, s.mood, s.eyes_closed,
-                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true, s.settings.surface_theme);
-    }
-
-    if (!s.status_banner.empty()) {
-        draw_text_vcenter(c, s.status_banner, Rect{content.x + content.w * 0.5f + 20.0f, content.y, 160.0f, 22.0f},
-                          10.0f, FontWeight::Medium, false, tp.c_green, TextAlign::Right);
+                          Rect{content.x, content.y, 280.0f, 22.0f}, 12.0f, FontWeight::Medium, false, muted);
     }
 
     std::string via = short_piko_provider_label(s);
-    Rect r_via{content.x + content.w - 148.0f, content.y, 144.0f, 22.0f};
+    Rect r_via{content.x + content.w - 156.0f, content.y, 152.0f, 22.0f};
     draw_text_vcenter(c, via, r_via, 10.5f, FontWeight::Medium, false,
-                      s.settings.api_key.empty() ? tp.c_amber : muted, TextAlign::Right);
+                      s.settings.api_key.empty() ? tp.hi : muted, TextAlign::Right);
     add_hit(out_hits, r_via, HitAction::OpenAiSettings);
 
     if (!s.is_online) {
-        draw_offline_panel(c, Rect{content.x, content.y + 28.0f, content.w, content.h - 28.0f}, lang, s.settings.surface_theme);
+        draw_offline_panel(c, Rect{content.x, content.y + 28.0f, content.w, content.h - 28.0f}, lang);
         return;
     }
 
@@ -246,7 +348,7 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
     }
 
     if (show_tabs) {
-        float bar_y = content.y + 26.0f;
+        float bar_y = content.y + 24.0f;
         float bar_h = 22.0f;
         float right_x = content.x + content.w;
         if (has_asst) {
@@ -289,14 +391,14 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
             const auto& tv = tabs[i];
             Rect rt{tx_tab, bar_y, tab_w, bar_h};
             bool hov = (!tv.active && s.hovered_action == HitAction::SelectChatSession && s.hovered_param == tv.idx);
-            Color fill = tv.active ? tp.nav_active_bg : (hov ? tp.card_hover : tp.pill_bg);
-            Color brd = tv.active ? (neutral ? tp.border_strong : accent.with_alpha(0.65f)) : tp.border;
+            Color fill = tv.active ? tp.card_hover : (hov ? tp.card_alt : tp.pill_bg);
+            Color brd = tv.active ? tp.border_strong : tp.border;
             c.fill_rounded_rect(rt, 11.0f, 11.0f, 11.0f, 11.0f, fill);
             c.stroke_rounded_rect(rt, 11.0f, 11.0f, 11.0f, 11.0f, brd, 1.0f);
 
             float text_x = rt.x + 9.0f;
             if (tv.loading || tv.unread) {
-                c.fill_circle({rt.x + 11.0f, rt.y + rt.h * 0.5f}, 2.6f, tv.loading ? tp.c_amber : tp.c_green);
+                c.fill_circle({rt.x + 11.0f, rt.y + rt.h * 0.5f}, 2.6f, tv.loading ? tp.mid : tp.hi);
                 text_x += 9.0f;
             }
             float close_sz = 16.0f;
@@ -328,7 +430,7 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
 
     auto draw_input_contents = [&](Rect r_inp, float pad_l, float pad_r, float font_sz, const std::string& hint_txt) {
         bool focused = (s.focused_text_field == 4);
-        Color brd = focused ? (neutral ? tp.border_strong : accent.with_alpha(0.75f)) : tp.border;
+        Color brd = focused ? tp.border_strong : tp.border;
         float rad = r_inp.h * 0.5f;
         c.fill_rounded_rect(r_inp, rad, rad, rad, rad, tp.input_bg);
         c.stroke_rounded_rect(r_inp, rad, rad, rad, rad, brd, focused ? 1.3f : 1.0f);
@@ -349,7 +451,7 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
             float cl_w = std::min(tw - 2.0f, mw);
             if (focused && s.text_select_all) {
                 c.fill_rounded_rect(Rect{tx - 2.0f, caret_y - 1.0f, std::min(tw, cl_w + 5.0f), caret_h + 2.0f},
-                                    4.0f, 4.0f, 4.0f, 4.0f, tp.c_blue.with_alpha(0.24f));
+                                    4.0f, 4.0f, 4.0f, 4.0f, tp.text.with_alpha(0.22f));
             }
             draw_text_vcenter(c, s.chat.input, Rect{tx, r_inp.y, tw, r_inp.h},
                               font_sz, FontWeight::Regular, false, white);
@@ -359,28 +461,32 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
         }
     };
 
-    float top_y = content.y + (show_tabs ? 54.0f : 28.0f);
+    float top_y = content.y + (show_tabs ? 52.0f : 26.0f);
 
     if (s.chat.messages.empty()) {
-        float mid_y = top_y + std::max(6.0f, ((content.y + content.h) - top_y - 146.0f) * 0.5f);
+        float mid_y = top_y + std::max(8.0f, ((content.y + content.h) - top_y - 152.0f) * 0.5f);
         Point disc_c{content.x + content.w * 0.5f, mid_y + 26.0f};
-        draw_eye_disc(c, disc_c, 54.0f, s.mood, s.eyes_closed,
-                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true, s.settings.surface_theme);
-        add_hit(out_hits, Rect{disc_c.x - 27.0f, disc_c.y - 27.0f, 54.0f, 54.0f}, HitAction::PokeMascot, 0, true);
+        c.fill_radial_glow(disc_c, 48.0f, Color::rgba(255, 255, 255, 0.08f), Color{0, 0, 0, 0});
+        draw_eye_disc(c, disc_c, 56.0f, s.mood, s.eyes_closed,
+                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true);
+        add_hit(out_hits, Rect{disc_c.x - 28.0f, disc_c.y - 28.0f, 56.0f, 56.0f}, HitAction::PokeMascot, 0, true);
 
-        Rect r_inp{content.x + 48.0f, mid_y + 66.0f, content.w - 96.0f, 36.0f};
+        Rect r_inp{content.x + 48.0f, mid_y + 68.0f, content.w - 96.0f, 38.0f};
         std::string hint = s.chat.has_screenshot
                                ? (std::string("[") + s.chat.target_window + "] " + tr_text(lang, "Ask about this window...", "Pencere hakkında sor..."))
                                : tr_text(lang, "Ask Piko something...", "Piko'ya bir şey sor...");
-        draw_input_contents(r_inp, 16.0f, 68.0f, 12.0f, hint);
-        add_hit(out_hits, Rect{r_inp.x, r_inp.y, r_inp.w - 68.0f, r_inp.h}, HitAction::EditChatInput);
+        draw_input_contents(r_inp, 16.0f, 70.0f, 12.0f, hint);
+        add_hit(out_hits, Rect{r_inp.x, r_inp.y, r_inp.w - 70.0f, r_inp.h}, HitAction::EditChatInput);
 
-        Rect r_cam{r_inp.x + r_inp.w - 62.0f, r_inp.y + 6.0f, 24.0f, 24.0f};
-        Color cam_col = s.chat.capturing ? tp.c_amber : (s.chat.has_screenshot ? tp.c_green : muted);
+        Rect r_cam{r_inp.x + r_inp.w - 64.0f, r_inp.y + 7.0f, 24.0f, 24.0f};
+        Color cam_col = (s.chat.capturing || s.chat.has_screenshot) ? tp.hi : muted;
         draw_icon_camera(c, {r_cam.x + 12.0f, r_cam.y + 12.0f}, 14.0f, cam_col);
+        if (s.chat.has_screenshot) {
+            c.fill_circle({r_cam.x + 20.0f, r_cam.y + 5.0f}, 2.3f, tp.hi);
+        }
         add_hit(out_hits, r_cam, HitAction::CaptureFrontWindow);
 
-        Rect r_send{r_inp.x + r_inp.w - 32.0f, r_inp.y + 4.0f, 28.0f, 28.0f};
+        Rect r_send{r_inp.x + r_inp.w - 33.0f, r_inp.y + 5.0f, 28.0f, 28.0f};
         c.fill_circle({r_send.x + 14.0f, r_send.y + 14.0f}, 14.0f, tp.pill_active_bg);
         draw_icon_up_arrow(c, {r_send.x + 14.0f, r_send.y + 14.0f}, 13.5f, tp.pill_active_text);
         add_hit(out_hits, r_send, HitAction::SendChat);
@@ -388,11 +494,11 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
         if (!s.chat.error.empty()) {
             bool no_key = s.settings.api_key.empty();
             float err_w = no_key ? (content.w - 216.0f) : (content.w - 96.0f);
-            c.draw_text(s.chat.error, Rect{content.x + 48.0f, mid_y + 112.0f, err_w, 38.0f},
-                        10.5f, FontWeight::Regular, false, tp.c_red,
+            c.draw_text(s.chat.error, Rect{content.x + 48.0f, mid_y + 116.0f, err_w, 38.0f},
+                        10.5f, FontWeight::Regular, false, tp.mid,
                         no_key ? TextAlign::Left : TextAlign::Center, true);
             if (no_key) {
-                Rect r_addk{content.x + content.w - 156.0f, mid_y + 114.0f, 108.0f, 24.0f};
+                Rect r_addk{content.x + content.w - 156.0f, mid_y + 118.0f, 108.0f, 24.0f};
                 draw_pill_btn(c, r_addk, tr_text(lang, "Add API key", "API Key Ekle"),
                               tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 10.5f);
                 add_hit(out_hits, r_addk, HitAction::OpenAiSettings);
@@ -403,7 +509,7 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
             float cx = content.x + 56.0f;
             float cw = (content.w - 112.0f - 24.0f) / 4.0f;
             for (int i = 0; i < 4; ++i) {
-                Rect rc{cx + static_cast<float>(i) * (cw + 8.0f), mid_y + 114.0f, cw, 26.0f};
+                Rect rc{cx + static_cast<float>(i) * (cw + 8.0f), mid_y + 118.0f, cw, 26.0f};
                 draw_pill_btn(c, rc, tr_text(lang, chips_en[i], chips_tr[i]),
                               tp.pill_bg, tp.border, white, 10.5f, FontWeight::Medium);
                 add_hit(out_hits, rc, HitAction::QuickPromptChip, i);
@@ -413,9 +519,8 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
     }
 
     // Full scrollable multi-message chat transcript
-    Rect vp{content.x, top_y, content.w, std::max(60.0f, (content.y + content.h) - top_y - 40.0f)};
-    c.fill_rounded_rect(vp, 12, 12, 12, 12, tp.card);
-    c.stroke_rounded_rect(vp, 12, 12, 12, 12, tp.border, 1.0f);
+    Rect vp{content.x, top_y, content.w, std::max(60.0f, (content.y + content.h) - top_y - 42.0f)};
+    draw_glass_card(c, vp, 14.0f, false, false);
 
     const float pad_x = 12.0f;
     const float pad_y = 8.0f;
@@ -465,10 +570,10 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
     float total_h = (acc_y > 0.0f ? acc_y - 4.0f : 0.0f) + pad_y * 2.0f;
     float max_sc = std::max(0.0f, total_h - vp.h);
     if (out_metrics) out_metrics->chat_max_scroll = max_sc;
-    float eff_scroll = s.chat.auto_scroll_bottom ? max_sc : std::max(0.0f, std::min(s.chat.scroll_y, max_sc));
+    float eff_scroll = s.chat.auto_scroll_bottom ? max_sc : std::max(0.0f, std::min(s.chat.visual_scroll_y, max_sc));
 
     c.save();
-    c.clip_rounded_rect(vp, 12, 12, 12, 12);
+    c.clip_rounded_rect(vp, 14, 14, 14, 14);
     for (const auto& lm : laid) {
         float y = vp.y + pad_y + lm.y - eff_scroll;
         if (y + lm.h < vp.y - 16.0f || y > vp.y + vp.h + 16.0f) continue;
@@ -492,7 +597,7 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
     if (!s.chat.error.empty()) {
         float y = vp.y + pad_y + err_y - eff_scroll;
         c.draw_text(s.chat.error, Rect{vp.x + pad_x, y, text_w, err_h + 10.0f},
-                    10.5f, FontWeight::Regular, false, tp.c_red, TextAlign::Left, true);
+                    10.5f, FontWeight::Regular, false, tp.mid, TextAlign::Left, true);
     }
     c.restore();
 
@@ -506,267 +611,235 @@ void draw_tab_piko(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
                             1.5f, 1.5f, 1.5f, 1.5f, tp.scroll_thumb);
     }
 
-    Rect r_inp{content.x, content.y + content.h - 34.0f, content.w, 34.0f};
+    Rect r_inp{content.x, content.y + content.h - 36.0f, content.w, 36.0f};
     std::string cont_hint = s.chat.has_screenshot
                                 ? (std::string("[") + s.chat.target_window + "] " + tr_text(lang, "Continue...", "Devam et..."))
                                 : tr_text(lang, "Continue...", "Devam et...");
-    draw_input_contents(r_inp, 15.0f, 66.0f, 11.5f, cont_hint);
-    add_hit(out_hits, Rect{r_inp.x, r_inp.y, r_inp.w - 66.0f, r_inp.h}, HitAction::EditChatInput);
+    draw_input_contents(r_inp, 15.0f, 68.0f, 11.5f, cont_hint);
+    add_hit(out_hits, Rect{r_inp.x, r_inp.y, r_inp.w - 68.0f, r_inp.h}, HitAction::EditChatInput);
 
-    Rect r_cam{r_inp.x + r_inp.w - 60.0f, r_inp.y + 5.0f, 24.0f, 24.0f};
-    Color cam_col = s.chat.capturing ? tp.c_amber : (s.chat.has_screenshot ? tp.c_green : muted);
+    Rect r_cam{r_inp.x + r_inp.w - 62.0f, r_inp.y + 6.0f, 24.0f, 24.0f};
+    Color cam_col = (s.chat.capturing || s.chat.has_screenshot) ? tp.hi : muted;
     draw_icon_camera(c, {r_cam.x + 12.0f, r_cam.y + 12.0f}, 14.0f, cam_col);
+    if (s.chat.has_screenshot) {
+        c.fill_circle({r_cam.x + 20.0f, r_cam.y + 5.0f}, 2.3f, tp.hi);
+    }
     add_hit(out_hits, r_cam, HitAction::CaptureFrontWindow);
 
-    Rect r_send{r_inp.x + r_inp.w - 31.0f, r_inp.y + 3.5f, 27.0f, 27.0f};
-    c.fill_circle({r_send.x + 13.5f, r_send.y + 13.5f}, 13.5f, tp.pill_active_bg);
-    draw_icon_up_arrow(c, {r_send.x + 13.5f, r_send.y + 13.5f}, 13.0f, tp.pill_active_text);
+    Rect r_send{r_inp.x + r_inp.w - 32.0f, r_inp.y + 4.0f, 28.0f, 28.0f};
+    c.fill_circle({r_send.x + 14.0f, r_send.y + 14.0f}, 14.0f, tp.pill_active_bg);
+    draw_icon_up_arrow(c, {r_send.x + 14.0f, r_send.y + 14.0f}, 13.0f, tp.pill_active_text);
     add_hit(out_hits, r_send, HitAction::SendChat);
 }
 
 void draw_tab_clock(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
-    Color purple = tp.c_purple;
-    Color cyan = tp.c_cyan;
+    Color dim = tp.dim;
 
-    // Header: Segmented Timer / Stopwatch toggle
-    Rect r_seg{content.x, content.y - 2.0f, 176.0f, 24.0f};
-    c.fill_rounded_rect(r_seg, 12, 12, 12, 12, tp.card);
-    c.stroke_rounded_rect(r_seg, 12, 12, 12, 12, tp.border, 1.0f);
-    Rect r_tm{r_seg.x + 2.0f, r_seg.y + 2.0f, 80.0f, 20.0f};
-    Rect r_sw{r_seg.x + 84.0f, r_seg.y + 2.0f, 90.0f, 20.0f};
-    if (!s.clock_stopwatch_mode) c.fill_rounded_rect(r_tm, 10, 10, 10, 10, tp.nav_active_bg);
-    else c.fill_rounded_rect(r_sw, 10, 10, 10, 10, tp.nav_active_bg);
+    const float gap = 12.0f;
+    const float hero_w = std::round((content.w - gap) * 0.60f);
+    Rect hero{content.x, content.y + 2.0f, hero_w, content.h - 4.0f};
+    Rect side{hero.x + hero.w + gap, content.y + 2.0f, content.w - hero_w - gap, content.h - 4.0f};
+
+    bool is_sw = s.clock_stopwatch_mode;
+    bool running_now = is_sw ? s.stopwatch.running : s.focus.running;
+    bool paused_mid = is_sw ? (!s.stopwatch.running && s.stopwatch.elapsed_sec > 0.01)
+                            : (!s.focus.running && s.focus.remaining_sec < s.focus.total_sec);
+
+    draw_glass_card(c, hero, 16.0f, false, running_now);
+    draw_glass_card(c, side, 16.0f, false, false);
+
+    // Hero Top Row: Clean Segmented Mode Switch only (ultra-minimal, no status pill)
+    Rect r_seg{hero.x + 16.0f, hero.y + 14.0f, 180.0f, 26.0f};
+    c.fill_rounded_rect(r_seg, 13.0f, 13.0f, 13.0f, 13.0f, tp.input_bg);
+    c.stroke_rounded_rect(r_seg, 13.0f, 13.0f, 13.0f, 13.0f, tp.border, 1.0f);
+    Rect r_tm{r_seg.x + 2.0f, r_seg.y + 2.0f, 84.0f, 22.0f};
+    Rect r_sw{r_seg.x + 88.0f, r_seg.y + 2.0f, 90.0f, 22.0f};
+    if (!is_sw) c.fill_rounded_rect(r_tm, 11.0f, 11.0f, 11.0f, 11.0f, tp.nav_active_bg);
+    else c.fill_rounded_rect(r_sw, 11.0f, 11.0f, 11.0f, 11.0f, tp.nav_active_bg);
     draw_text_vcenter(c, tr_text(lang, "Timer", "Sayaç"), r_tm, 10.5f, FontWeight::SemiBold, false,
-                      !s.clock_stopwatch_mode ? white : muted, TextAlign::Center);
+                      !is_sw ? tp.pill_active_text : muted, TextAlign::Center);
     draw_text_vcenter(c, tr_text(lang, "Stopwatch", "Kronometre"), r_sw, 10.5f, FontWeight::SemiBold, false,
-                      s.clock_stopwatch_mode ? white : muted, TextAlign::Center);
+                      is_sw ? tp.pill_active_text : muted, TextAlign::Center);
     add_hit(out_hits, r_tm, HitAction::ClockSelectMode, 0);
     add_hit(out_hits, r_sw, HitAction::ClockSelectMode, 1);
 
-    if (!s.clock_stopwatch_mode) {
-        // TIMER MODE
-        if (s.focus.running) {
-            Rect r_add{content.x + content.w - 64.0f, content.y - 1.0f, 64.0f, 22.0f};
-            draw_pill_btn(c, r_add, tr_text(lang, "+5 min", "+5 dk"), tp.pill_bg, tp.border, white, 10.5f);
-            add_hit(out_hits, r_add, HitAction::FocusAdd5Min);
-        } else {
-            const char* pnames[5] = {"5", "15", "25", "45", "60"};
-            for (int i = 0; i < 5; ++i) {
-                Rect rp{content.x + content.w - 166.0f + static_cast<float>(i) * 27.0f, content.y - 1.0f, 25.0f, 22.0f};
-                bool active = (s.focus.preset_index == i);
-                if (active) c.fill_rounded_rect(rp, 6, 6, 6, 6, tp.nav_active_bg);
-                draw_text_vcenter(c, pnames[i], rp, 11.0f, active ? FontWeight::Bold : FontWeight::Regular, true,
-                                  active ? white : muted, TextAlign::Center);
-                add_hit(out_hits, rp, HitAction::FocusSelectPreset, i);
+    // Minimal Typographic Center Stage (no 100% dial, no bottom ruler bar)
+    std::string main_time = is_sw ? format_stopwatch(s.stopwatch.elapsed_sec)
+                                  : format_mmss(s.focus.remaining_sec);
+    float ctrl_y = hero.y + hero.h - 44.0f;
+    float ctrl_h = 30.0f;
+    float stage_top = r_seg.y + r_seg.h + 4.0f;
+    float stage_h = std::max(54.0f, ctrl_y - stage_top - 4.0f);
+    draw_text_vcenter(c, main_time, Rect{hero.x + 18.0f, stage_top, hero.w - 36.0f, stage_h},
+                      is_sw ? 48.0f : 56.0f, FontWeight::Bold, true, white);
+
+    // Hero Bottom Action Dock: Primary Control + Secondary Action + Quiet Telemetry
+    Rect r_pri{hero.x + 16.0f, ctrl_y, 118.0f, ctrl_h};
+    c.fill_rounded_rect(r_pri, 15.0f, 15.0f, 15.0f, 15.0f, tp.pill_active_bg);
+    if (running_now) {
+        draw_icon_pause(c, {r_pri.x + 21.0f, r_pri.y + ctrl_h * 0.5f}, 11.5f, tp.pill_active_text);
+    } else {
+        draw_icon_play(c, {r_pri.x + 22.0f, r_pri.y + ctrl_h * 0.5f}, 11.5f, tp.pill_active_text);
+    }
+    const char* pri_lbl = running_now ? tr_text(lang, "Pause", "Duraklat")
+                                      : (paused_mid ? tr_text(lang, "Resume", "Devam")
+                                                    : tr_text(lang, "Start", "Başlat"));
+    draw_text_vcenter(c, pri_lbl, Rect{r_pri.x + 32.0f, r_pri.y, r_pri.w - 40.0f, ctrl_h},
+                      11.2f, FontWeight::Bold, false, tp.pill_active_text, TextAlign::Center);
+    add_hit(out_hits, r_pri, is_sw ? HitAction::StopwatchToggle : HitAction::FocusToggle);
+
+    float next_x = r_pri.x + r_pri.w + 8.0f;
+    if (!is_sw) {
+        if (running_now || paused_mid) {
+            Rect r_rst{next_x, ctrl_y, 82.0f, ctrl_h};
+            bool hov_rst = (s.hovered_action == HitAction::FocusStop);
+            draw_pill_btn(c, r_rst, tr_text(lang, "Reset", "Sıfırla"),
+                          hov_rst ? tp.card_hover : tp.pill_bg,
+                          hov_rst ? tp.border_strong : tp.border, white, 10.6f, FontWeight::SemiBold);
+            add_hit(out_hits, r_rst, HitAction::FocusStop);
+            next_x += 90.0f;
+        }
+        Rect r_add{next_x, ctrl_y, 68.0f, ctrl_h};
+        bool hov_add = (s.hovered_action == HitAction::FocusAdd5Min);
+        draw_pill_btn(c, r_add, tr_text(lang, "+5 min", "+5 dk"),
+                      hov_add ? tp.card_hover : tp.pill_bg,
+                      hov_add ? tp.border_strong : tp.border, white, 10.6f, FontWeight::SemiBold);
+        add_hit(out_hits, r_add, HitAction::FocusAdd5Min);
+        next_x += 76.0f;
+
+        std::string end_meta = std::string(tr_text(lang, "Done at ", "Bitiş ")) + s.focus.done_at_text;
+        draw_text_vcenter(c, end_meta, Rect{next_x, ctrl_y, std::max(40.0f, (hero.x + hero.w - 16.0f) - next_x), ctrl_h},
+                          10.4f, FontWeight::Medium, true, muted, TextAlign::Right);
+    } else {
+        if (running_now) {
+            Rect r_lap{next_x, ctrl_y, 84.0f, ctrl_h};
+            bool hov_lap = (s.hovered_action == HitAction::StopwatchLap);
+            draw_pill_btn(c, r_lap, std::string("+ ") + tr_text(lang, "Lap", "Tur"),
+                          hov_lap ? tp.card_hover : tp.pill_bg,
+                          hov_lap ? tp.border_strong : tp.border, white, 10.6f, FontWeight::SemiBold);
+            add_hit(out_hits, r_lap, HitAction::StopwatchLap);
+            next_x += 92.0f;
+        } else if (paused_mid) {
+            Rect r_rst{next_x, ctrl_y, 84.0f, ctrl_h};
+            bool hov_rst = (s.hovered_action == HitAction::StopwatchReset);
+            draw_pill_btn(c, r_rst, tr_text(lang, "Reset", "Sıfırla"),
+                          hov_rst ? tp.card_hover : tp.pill_bg,
+                          hov_rst ? tp.border_strong : tp.border, white, 10.6f, FontWeight::SemiBold);
+            add_hit(out_hits, r_rst, HitAction::StopwatchReset);
+            next_x += 92.0f;
+        }
+        std::string lap_meta = std::to_string(s.stopwatch.laps.size()) + " " + tr_text(lang, "laps", "tur");
+        draw_text_vcenter(c, lap_meta, Rect{next_x, ctrl_y, std::max(40.0f, (hero.x + hero.w - 16.0f) - next_x), ctrl_h},
+                          10.4f, FontWeight::Medium, true, muted, TextAlign::Right);
+    }
+
+    // Right Companion Panel (clean header without redundant wall-clock time)
+    if (!is_sw) {
+        draw_text_vcenter(c, tr_text(lang, "Quick Presets", "Hızlı Süreler"),
+                          Rect{side.x + 14.0f, side.y + 13.0f, side.w - 28.0f, 18.0f},
+                          11.2f, FontWeight::SemiBold, false, white);
+        c.draw_line({side.x + 14.0f, side.y + 37.0f}, {side.x + side.w - 14.0f, side.y + 37.0f}, tp.border, 0.9f);
+
+        static constexpr const char* kPresVals[5] = {"5", "15", "25", "45", "60"};
+        const float pg = 8.0f;
+        const float pw = (side.w - 28.0f - pg * 2.0f) / 3.0f;
+        const float avail_h = std::max(84.0f, side.h - 56.0f);
+        const float ph = std::min(58.0f, (avail_h - pg) * 0.5f);
+        const float py0 = side.y + 38.0f + std::max(8.0f, ((side.h - 46.0f) - (ph * 2.0f + pg)) * 0.5f);
+
+        for (int i = 0; i < 6; ++i) {
+            int row = i / 3;
+            int col = i % 3;
+            Rect tile{side.x + 14.0f + static_cast<float>(col) * (pw + pg),
+                      py0 + static_cast<float>(row) * (ph + pg),
+                      pw, ph};
+            if (i < 5) {
+                bool sel = (s.focus.preset_index == i && !running_now);
+                bool hov = (s.hovered_action == HitAction::FocusSelectPreset && s.hovered_param == i);
+                Color bg = sel ? tp.pill_active_bg : (hov ? tp.card_hover : tp.input_bg);
+                Color brd = sel ? tp.pill_active_bg : (hov ? tp.border_strong : tp.border);
+                Color tc = sel ? tp.pill_active_text : white;
+                Color sc = sel ? tp.pill_active_text.with_alpha(0.75f) : muted;
+                c.fill_rounded_rect(tile, 11.0f, 11.0f, 11.0f, 11.0f, bg);
+                c.stroke_rounded_rect(tile, 11.0f, 11.0f, 11.0f, 11.0f, brd, 1.0f);
+                draw_text_vcenter(c, kPresVals[i], Rect{tile.x, tile.y + (ph - 36.0f) * 0.5f, tile.w, 22.0f},
+                                  16.5f, FontWeight::Bold, true, tc, TextAlign::Center);
+                draw_text_vcenter(c, tr_text(lang, "min", "dk"), Rect{tile.x, tile.y + (ph - 36.0f) * 0.5f + 22.0f, tile.w, 14.0f},
+                                  9.2f, FontWeight::Medium, false, sc, TextAlign::Center);
+                add_hit(out_hits, tile, HitAction::FocusSelectPreset, i);
+            } else {
+                bool hov = (s.hovered_action == HitAction::FocusAdd5Min);
+                c.fill_rounded_rect(tile, 11.0f, 11.0f, 11.0f, 11.0f, hov ? tp.card_hover : tp.pill_bg);
+                c.stroke_rounded_rect(tile, 11.0f, 11.0f, 11.0f, 11.0f, hov ? tp.border_strong : tp.border, 1.0f);
+                draw_text_vcenter(c, "+5", Rect{tile.x, tile.y + (ph - 36.0f) * 0.5f, tile.w, 22.0f},
+                                  16.0f, FontWeight::Bold, true, white, TextAlign::Center);
+                draw_text_vcenter(c, tr_text(lang, "min", "dk"), Rect{tile.x, tile.y + (ph - 36.0f) * 0.5f + 22.0f, tile.w, 14.0f},
+                                  9.2f, FontWeight::Medium, false, muted, TextAlign::Center);
+                add_hit(out_hits, tile, HitAction::FocusAdd5Min);
             }
-            draw_text_vcenter(c, tr_text(lang, "min", "dk"), Rect{content.x + content.w - 28.0f, content.y - 1.0f, 28.0f, 22.0f},
-                              10.5f, FontWeight::Regular, false, muted, TextAlign::Right);
         }
+    } else {
+        draw_text_vcenter(c, tr_text(lang, "Lap Splits", "Tur Geçmişi"),
+                          Rect{side.x + 14.0f, side.y + 13.0f, side.w - 86.0f, 18.0f},
+                          11.2f, FontWeight::SemiBold, false, white);
+        std::string cnt_str = std::to_string(s.stopwatch.laps.size()) + " " + tr_text(lang, "laps", "tur");
+        draw_text_vcenter(c, cnt_str,
+                          Rect{side.x + side.w - 76.0f, side.y + 13.0f, 62.0f, 18.0f},
+                          10.0f, FontWeight::Medium, true, dim, TextAlign::Right);
+        c.draw_line({side.x + 14.0f, side.y + 37.0f}, {side.x + side.w - 14.0f, side.y + 37.0f}, tp.border, 0.9f);
 
-        Point disc_c{content.x + 74.0f, content.y + 98.0f};
-        draw_eye_disc(c, disc_c, 82.0f, s.mood, s.eyes_closed,
-                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true, s.settings.surface_theme);
-        add_hit(out_hits, Rect{disc_c.x - 41.0f, disc_c.y - 41.0f, 82.0f, 82.0f}, HitAction::PokeMascot, 0, true);
-
-        Point dial_c{content.x + content.w * 0.5f, content.y + 98.0f};
-        float dial_r = 72.0f;
-        c.fill_radial_glow(dial_c, dial_r + 18.0f, purple.with_alpha(s.focus.running ? 0.22f : 0.12f), Color{0, 0, 0, 0});
-        for (int i = 0; i < 60; ++i) {
-            float ang = static_cast<float>(i) * 6.0f * 3.14159265f / 180.0f;
-            float r0 = dial_r - 2.0f;
-            float r1 = dial_r + ((i % 5 == 0) ? 3.5f : 1.5f);
-            c.draw_line({dial_c.x + std::cos(ang) * r0, dial_c.y + std::sin(ang) * r0},
-                        {dial_c.x + std::cos(ang) * r1, dial_c.y + std::sin(ang) * r1},
-                        tp.text.with_alpha((i % 5 == 0) ? 0.28f : 0.12f), 1.0f);
-        }
-        c.stroke_circle(dial_c, dial_r - 7.0f, tp.border, 2.5f);
-        float frac = (s.focus.total_sec > 0) ? static_cast<float>(s.focus.remaining_sec) / static_cast<float>(s.focus.total_sec) : 0.0f;
-        float sweep = 360.0f * frac;
-        c.stroke_arc(dial_c, dial_r - 7.0f, -90.0f, sweep, purple, 2.8f);
-        float tip_rad = (-90.0f + sweep) * 3.14159265f / 180.0f;
-        c.fill_circle({dial_c.x + std::cos(tip_rad) * (dial_r - 7.0f), dial_c.y + std::sin(tip_rad) * (dial_r - 7.0f)}, 3.5f, white);
-
-        draw_nav_icon(c, ExpandedTab::Modes, {dial_c.x, dial_c.y - 34.0f}, 11.0f, purple);
-        draw_text_vcenter(c, format_mmss(s.focus.remaining_sec),
-                          Rect{dial_c.x - 52.0f, dial_c.y - 20.0f, 104.0f, 34.0f}, 27.0f, FontWeight::Bold, false, white, TextAlign::Center);
-        draw_text_vcenter(c, std::string(tr_text(lang, "Done at ", "Bitiş ")) + s.focus.done_at_text,
-                          Rect{dial_c.x - 50.0f, dial_c.y + 16.0f, 100.0f, 16.0f}, 10.0f, FontWeight::Regular, false, muted, TextAlign::Center);
-
-        bool paused_mid = (!s.focus.running && s.focus.remaining_sec < s.focus.total_sec);
-        if (s.focus.running || paused_mid) {
-            Point p_stop{content.x + content.w - 94.0f, content.y + 78.0f};
-            Point p_main{content.x + content.w - 38.0f, content.y + 78.0f};
-            c.fill_circle(p_stop, 20.0f, tp.pill_bg);
-            c.stroke_circle(p_stop, 20.0f, tp.border, 1.0f);
-            draw_icon_stop(c, p_stop, 12.0f, white);
-            draw_text_vcenter(c, tr_text(lang, "Reset", "Sıfırla"), Rect{p_stop.x - 24.0f, p_stop.y + 24.0f, 48.0f, 16.0f},
-                              10.0f, FontWeight::Medium, false, muted, TextAlign::Center);
-            add_hit(out_hits, Rect{p_stop.x - 24.0f, p_stop.y - 24.0f, 48.0f, 64.0f}, HitAction::FocusStop);
-
-            c.fill_circle(p_main, 22.0f, tp.pill_active_bg);
-            if (s.focus.running) draw_icon_pause(c, p_main, 14.0f, tp.pill_active_text);
-            else draw_icon_play(c, p_main, 14.0f, tp.pill_active_text);
-            draw_text_vcenter(c, s.focus.running ? tr_text(lang, "Pause", "Duraklat") : tr_text(lang, "Resume", "Devam"),
-                              Rect{p_main.x - 26.0f, p_main.y + 24.0f, 52.0f, 16.0f},
-                              10.0f, FontWeight::Medium, false, white, TextAlign::Center);
-            add_hit(out_hits, Rect{p_main.x - 24.0f, p_main.y - 24.0f, 48.0f, 64.0f}, HitAction::FocusToggle);
+        if (s.stopwatch.laps.empty()) {
+            Point ic{side.x + side.w * 0.5f, side.y + 88.0f};
+            c.fill_circle(ic, 20.0f, tp.input_bg);
+            c.stroke_circle(ic, 20.0f, tp.border, 1.0f);
+            draw_nav_icon(c, ExpandedTab::Clock, ic, 17.0f, muted);
+            draw_text_vcenter(c, tr_text(lang, "No laps recorded", "Henüz tur kaydedilmedi"),
+                              Rect{side.x + 14.0f, side.y + 116.0f, side.w - 28.0f, 18.0f},
+                              11.2f, FontWeight::SemiBold, false, white, TextAlign::Center);
+            draw_text_vcenter(c, tr_text(lang, "Press + Lap while running", "Çalışırken + Tur ile kaydedin"),
+                              Rect{side.x + 14.0f, side.y + 136.0f, side.w - 28.0f, 16.0f},
+                              9.8f, FontWeight::Regular, false, muted, TextAlign::Center);
         } else {
-            Point p_start{content.x + content.w - 58.0f, content.y + 78.0f};
-            c.fill_circle(p_start, 22.0f, tp.pill_active_bg);
-            draw_icon_play(c, p_start, 14.0f, tp.pill_active_text);
-            draw_text_vcenter(c, tr_text(lang, "Start", "Başlat"), Rect{p_start.x - 26.0f, p_start.y + 24.0f, 52.0f, 16.0f},
-                              10.5f, FontWeight::Medium, false, white, TextAlign::Center);
-            add_hit(out_hits, Rect{p_start.x - 26.0f, p_start.y - 26.0f, 52.0f, 68.0f}, HitAction::FocusToggle);
+            int max_l = std::min(5, static_cast<int>(s.stopwatch.laps.size()));
+            int total_l = static_cast<int>(s.stopwatch.laps.size());
+            const float row_h = 24.0f;
+            const float row_gap = 4.0f;
+            float ry = side.y + 45.0f;
+            for (int i = 0; i < max_l; ++i) {
+                Rect rr{side.x + 12.0f, ry + static_cast<float>(i) * (row_h + row_gap), side.w - 24.0f, row_h};
+                c.fill_rounded_rect(rr, 7.0f, 7.0f, 7.0f, 7.0f, (i == 0) ? tp.card_hover : tp.input_bg);
+                if (i == 0) {
+                    c.stroke_rounded_rect(rr, 7.0f, 7.0f, 7.0f, 7.0f, tp.border_strong, 0.8f);
+                }
+                char lbuf[20];
+                std::snprintf(lbuf, sizeof(lbuf), "#%d", total_l - i);
+                draw_text_vcenter(c, lbuf, Rect{rr.x + 9.0f, rr.y, 32.0f, rr.h},
+                                  10.2f, FontWeight::Bold, true, (i == 0) ? tp.hi : muted);
+                double prev_t = (i + 1 < total_l) ? s.stopwatch.laps[i + 1] : 0.0;
+                double delta_t = std::max(0.0, s.stopwatch.laps[i] - prev_t);
+                draw_text_vcenter(c, std::string("+") + format_stopwatch(delta_t),
+                                  Rect{rr.x + 42.0f, rr.y, 76.0f, rr.h},
+                                  9.8f, FontWeight::Regular, true, muted, TextAlign::Center);
+                draw_text_vcenter(c, format_stopwatch(s.stopwatch.laps[i]),
+                                  Rect{rr.x + rr.w - 86.0f, rr.y, 77.0f, rr.h},
+                                  10.6f, FontWeight::SemiBold, true, white, TextAlign::Right);
+            }
         }
-        return;
-    }
-
-    // STOPWATCH MODE
-    draw_text_vcenter(c, s.stopwatch.running ? tr_text(lang, "Counting", "Sayıyor") : tr_text(lang, "Ready", "Hazır"),
-                      Rect{content.x + content.w - 110.0f, content.y, 110.0f, 20.0f},
-                      11.0f, FontWeight::Medium, false, s.stopwatch.running ? cyan : muted, TextAlign::Right);
-
-    if (s.stopwatch.laps.empty()) {
-        Point disc_c{content.x + 74.0f, content.y + 98.0f};
-        draw_eye_disc(c, disc_c, 82.0f, s.mood, s.eyes_closed,
-                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true, s.settings.surface_theme);
-        add_hit(out_hits, Rect{disc_c.x - 41.0f, disc_c.y - 41.0f, 82.0f, 82.0f}, HitAction::PokeMascot, 0, true);
-    } else {
-        Rect r_laps{content.x, content.y + 34.0f, 168.0f, content.h - 36.0f};
-        c.fill_rounded_rect(r_laps, 12, 12, 12, 12, tp.card);
-        c.stroke_rounded_rect(r_laps, 12, 12, 12, 12, tp.border, 1.0f);
-        draw_text_vcenter(c, tr_text(lang, "Laps", "Turlar"), Rect{r_laps.x + 12.0f, r_laps.y + 8.0f, 90.0f, 14.0f},
-                          10.5f, FontWeight::SemiBold, false, cyan);
-        int max_l = std::min(5, static_cast<int>(s.stopwatch.laps.size()));
-        int total_l = static_cast<int>(s.stopwatch.laps.size());
-        for (int i = 0; i < max_l; ++i) {
-            float ly = r_laps.y + 28.0f + static_cast<float>(i) * 23.0f;
-            char lbuf[16];
-            std::snprintf(lbuf, sizeof(lbuf), "%s %d", tr_text(lang, "Lap", "Tur"), total_l - i);
-            draw_text_vcenter(c, lbuf, Rect{r_laps.x + 12.0f, ly, 60.0f, 16.0f}, 10.0f, FontWeight::Regular, false, muted);
-            draw_text_vcenter(c, format_stopwatch(s.stopwatch.laps[i]), Rect{r_laps.x + 74.0f, ly, r_laps.w - 86.0f, 16.0f},
-                              10.5f, FontWeight::SemiBold, true, white, TextAlign::Right);
-        }
-    }
-
-    Point dial_c{content.x + content.w * 0.5f, content.y + 98.0f};
-    float dial_r = 72.0f;
-    c.fill_radial_glow(dial_c, dial_r + 18.0f, cyan.with_alpha(s.stopwatch.running ? 0.22f : 0.11f), Color{0, 0, 0, 0});
-    for (int i = 0; i < 60; ++i) {
-        float ang = static_cast<float>(i) * 6.0f * 3.14159265f / 180.0f;
-        float r0 = dial_r - 2.0f;
-        float r1 = dial_r + ((i % 5 == 0) ? 3.5f : 1.5f);
-        c.draw_line({dial_c.x + std::cos(ang) * r0, dial_c.y + std::sin(ang) * r0},
-                    {dial_c.x + std::cos(ang) * r1, dial_c.y + std::sin(ang) * r1},
-                    tp.text.with_alpha((i % 5 == 0) ? 0.28f : 0.12f), 1.0f);
-    }
-    c.stroke_circle(dial_c, dial_r - 7.0f, tp.border, 2.5f);
-    float sec_mod = static_cast<float>(std::fmod(s.stopwatch.elapsed_sec, 60.0));
-    float sweep = (sec_mod / 60.0f) * 360.0f;
-    if (s.stopwatch.elapsed_sec > 0.01) {
-        c.stroke_arc(dial_c, dial_r - 7.0f, -90.0f, sweep, cyan, 2.8f);
-    }
-    float tip_rad = (-90.0f + sweep) * 3.14159265f / 180.0f;
-    c.fill_circle({dial_c.x + std::cos(tip_rad) * (dial_r - 7.0f), dial_c.y + std::sin(tip_rad) * (dial_r - 7.0f)}, 3.5f, white);
-
-    draw_nav_icon(c, ExpandedTab::Clock, {dial_c.x, dial_c.y - 34.0f}, 11.0f, cyan);
-    draw_text_vcenter(c, format_stopwatch(s.stopwatch.elapsed_sec),
-                      Rect{dial_c.x - 54.0f, dial_c.y - 20.0f, 108.0f, 34.0f}, 24.0f, FontWeight::Bold, false, white, TextAlign::Center);
-    std::string lap_sub = std::to_string(s.stopwatch.laps.size()) + " " + tr_text(lang, "laps", "tur");
-    draw_text_vcenter(c, lap_sub, Rect{dial_c.x - 50.0f, dial_c.y + 16.0f, 100.0f, 16.0f},
-                      10.0f, FontWeight::Regular, false, muted, TextAlign::Center);
-
-    if (s.stopwatch.running) {
-        Point p_lap{content.x + content.w - 94.0f, content.y + 78.0f};
-        Point p_pause{content.x + content.w - 38.0f, content.y + 78.0f};
-        c.fill_circle(p_lap, 20.0f, tp.pill_bg);
-        c.stroke_circle(p_lap, 20.0f, tp.border, 1.0f);
-        draw_icon_plus(c, p_lap, 13.0f, white);
-        draw_text_vcenter(c, tr_text(lang, "Lap", "Tur"), Rect{p_lap.x - 24.0f, p_lap.y + 24.0f, 48.0f, 16.0f},
-                          10.0f, FontWeight::Medium, false, muted, TextAlign::Center);
-        add_hit(out_hits, Rect{p_lap.x - 24.0f, p_lap.y - 24.0f, 48.0f, 64.0f}, HitAction::StopwatchLap);
-
-        c.fill_circle(p_pause, 22.0f, tp.pill_active_bg);
-        draw_icon_pause(c, p_pause, 14.0f, tp.pill_active_text);
-        draw_text_vcenter(c, tr_text(lang, "Pause", "Duraklat"), Rect{p_pause.x - 26.0f, p_pause.y + 24.0f, 52.0f, 16.0f},
-                          10.0f, FontWeight::Medium, false, white, TextAlign::Center);
-        add_hit(out_hits, Rect{p_pause.x - 24.0f, p_pause.y - 24.0f, 48.0f, 64.0f}, HitAction::StopwatchToggle);
-    } else if (s.stopwatch.elapsed_sec > 0.01) {
-        Point p_reset{content.x + content.w - 94.0f, content.y + 78.0f};
-        Point p_start{content.x + content.w - 38.0f, content.y + 78.0f};
-        c.fill_circle(p_reset, 20.0f, tp.pill_bg);
-        c.stroke_circle(p_reset, 20.0f, tp.border, 1.0f);
-        draw_icon_stop(c, p_reset, 12.0f, white);
-        draw_text_vcenter(c, tr_text(lang, "Reset", "Sıfırla"), Rect{p_reset.x - 24.0f, p_reset.y + 24.0f, 48.0f, 16.0f},
-                          10.0f, FontWeight::Medium, false, muted, TextAlign::Center);
-        add_hit(out_hits, Rect{p_reset.x - 24.0f, p_reset.y - 24.0f, 48.0f, 64.0f}, HitAction::StopwatchReset);
-
-        c.fill_circle(p_start, 22.0f, tp.pill_active_bg);
-        draw_icon_play(c, p_start, 14.0f, tp.pill_active_text);
-        draw_text_vcenter(c, tr_text(lang, "Resume", "Devam"), Rect{p_start.x - 26.0f, p_start.y + 24.0f, 52.0f, 16.0f},
-                          10.0f, FontWeight::Medium, false, white, TextAlign::Center);
-        add_hit(out_hits, Rect{p_start.x - 24.0f, p_start.y - 24.0f, 48.0f, 64.0f}, HitAction::StopwatchToggle);
-    } else {
-        Point p_start{content.x + content.w - 58.0f, content.y + 78.0f};
-        c.fill_circle(p_start, 22.0f, tp.pill_active_bg);
-        draw_icon_play(c, p_start, 14.0f, tp.pill_active_text);
-        draw_text_vcenter(c, tr_text(lang, "Start", "Başlat"), Rect{p_start.x - 26.0f, p_start.y + 24.0f, 52.0f, 16.0f},
-                          10.5f, FontWeight::Medium, false, white, TextAlign::Center);
-        add_hit(out_hits, Rect{p_start.x - 26.0f, p_start.y - 26.0f, 52.0f, 68.0f}, HitAction::StopwatchToggle);
-    }
-}
-
-void draw_tab_modes(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
-    Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
-    Color white = tp.text;
-    Color muted = tp.muted;
-
-    draw_text_vcenter(c, tr_text(lang, "Modes", "Modlar"), Rect{content.x, content.y, 80.0f, 20.0f}, 13.0f, FontWeight::SemiBold, false, white);
-    draw_text_vcenter(c, tr_text(lang, "Behavior & visibility", "Davranış ve görünürlük"),
-                      Rect{content.x + 62.0f, content.y, 200.0f, 20.0f}, 11.5f, FontWeight::Regular, false, muted);
-
-    struct ModeCard { const char* en; const char* tr; const char* sub_en; const char* sub_tr; bool on; HitAction act; };
-    ModeCard cards[3] = {
-        {"Quiet", "Sessiz", "Mute chimes & popups", "Sesleri ve uyarıları sustur", s.settings.quiet_mode, HitAction::ToggleQuiet},
-        {"Hide in games", "Oyunlarda gizle", "Auto-hide on fullscreen", "Tam ekranda otomatik gizle", s.settings.hide_in_games, HitAction::ToggleHideInGames},
-        {"Open on hover", "Üzerine gelince aç", "Expand idle pill on hover", "İmleçle adayı aç", s.settings.hover_to_expand, HitAction::ToggleHoverExpand},
-    };
-
-    float cw = (content.w - 20.0f) / 3.0f;
-    for (int i = 0; i < 3; ++i) {
-        Rect rc{content.x + static_cast<float>(i) * (cw + 10.0f), content.y + 30.0f, cw, content.h - 34.0f};
-        c.fill_rounded_rect(rc, 14, 14, 14, 14, cards[i].on ? tp.card_hover : tp.card);
-        c.stroke_rounded_rect(rc, 14, 14, 14, 14,
-                              cards[i].on ? tp.c_purple.with_alpha(0.55f) : tp.border, 1.0f);
-        draw_text_vcenter(c, tr_text(lang, cards[i].en, cards[i].tr), Rect{rc.x + 14.0f, rc.y + 14.0f, rc.w - 28.0f, 18.0f},
-                          12.5f, FontWeight::SemiBold, false, white);
-        c.draw_text(tr_text(lang, cards[i].sub_en, cards[i].sub_tr), Rect{rc.x + 14.0f, rc.y + 40.0f, rc.w - 28.0f, 38.0f},
-                    11.0f, FontWeight::Regular, false, muted, TextAlign::Left, true);
-        draw_ios_toggle(c, Rect{rc.x + 14.0f, rc.y + rc.h - 32.0f, 34.0f, 18.0f}, cards[i].on, tp.toggle_off);
-        add_hit(out_hits, rc, cards[i].act);
     }
 }
 
 void draw_tab_clips(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
 
-    draw_text_vcenter(c, tr_text(lang, "Clipboard", "Pano"), Rect{content.x, content.y, 76.0f, 20.0f},
-                      13.0f, FontWeight::SemiBold, false, white);
     std::string cnt = std::to_string(s.clips.size()) + " " + tr_text(lang, "items", "öğe");
-    draw_text_vcenter(c, cnt, Rect{content.x + 78.0f, content.y, 80.0f, 20.0f}, 11.5f, FontWeight::Regular, false, muted);
-
-    if (!s.status_banner.empty()) {
-        draw_text_vcenter(c, s.status_banner, Rect{content.x + 170.0f, content.y, 180.0f, 20.0f},
-                          11.0f, FontWeight::Medium, false, tp.c_green, TextAlign::Center);
-    }
+    draw_text_vcenter(c, cnt, Rect{content.x, content.y, 120.0f, 20.0f}, 11.5f, FontWeight::Medium, false, muted);
 
     if (s.clips.size() > 4) {
         Rect r_l{content.x + content.w - 134.0f, content.y, 20.0f, 20.0f};
@@ -783,8 +856,7 @@ void draw_tab_clips(Canvas& c, const AppState& s, Rect content, std::vector<HitR
 
     if (s.clips.empty()) {
         Rect empty_r{content.x, content.y + 28.0f, content.w, content.h - 30.0f};
-        c.fill_rounded_rect(empty_r, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(empty_r, 14, 14, 14, 14, tp.border, 1.0f);
+        draw_glass_card(c, empty_r, 15.0f, false, false);
         draw_text_vcenter(c, tr_text(lang, "Copy text, code, links or #hex colours to see them here.",
                                      "Metin, kod, bağlantı veya #hex renk kopyalayın."),
                           empty_r, 12.0f, FontWeight::Regular, false, muted, TextAlign::Center);
@@ -797,24 +869,23 @@ void draw_tab_clips(Canvas& c, const AppState& s, Rect content, std::vector<HitR
         if (idx >= static_cast<int>(s.clips.size())) break;
         const ClipItem& item = s.clips[idx];
         Rect rc{content.x + static_cast<float>(slot) * (cw + 10.0f), content.y + 28.0f, cw, content.h - 30.0f};
-        c.fill_rounded_rect(rc, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(rc, 14, 14, 14, 14, tp.border, 1.0f);
+        draw_glass_card(c, rc, 14.0f, false, false);
 
-        const char* kind_lbl = "Text";
-        if (item.kind == ClipKind::Code) kind_lbl = "Code";
-        else if (item.kind == ClipKind::Colour) kind_lbl = "Colour";
-        else if (item.kind == ClipKind::Link) kind_lbl = "Link";
-        draw_text_vcenter(c, kind_lbl, Rect{rc.x + 12.0f, rc.y + 10.0f, 52.0f, 14.0f}, 9.5f, FontWeight::Medium, false, muted);
-        draw_text_vcenter(c, format_age_short(item.created_epoch), Rect{rc.x + 64.0f, rc.y + 10.0f, rc.w - 76.0f, 14.0f},
+        const char* kind_lbl = "TEXT";
+        if (item.kind == ClipKind::Code) kind_lbl = "CODE";
+        else if (item.kind == ClipKind::Colour) kind_lbl = "COLOUR";
+        else if (item.kind == ClipKind::Link) kind_lbl = "LINK";
+        draw_text_vcenter(c, kind_lbl, Rect{rc.x + 12.0f, rc.y + 11.0f, 56.0f, 14.0f}, 9.0f, FontWeight::Bold, false, tp.mid);
+        draw_text_vcenter(c, format_age_short(item.created_epoch), Rect{rc.x + 68.0f, rc.y + 11.0f, rc.w - 80.0f, 14.0f},
                           9.5f, FontWeight::Regular, false, muted, TextAlign::Right);
 
         if (item.kind == ClipKind::Colour) {
-            Rect sw{rc.x + 10.0f, rc.y + 30.0f, rc.w - 20.0f, rc.h - 58.0f};
+            Rect sw{rc.x + 10.0f, rc.y + 32.0f, rc.w - 20.0f, rc.h - 60.0f};
             c.fill_rounded_rect(sw, 9, 9, 9, 9, item.swatch_color);
             draw_text_vcenter(c, item.text, Rect{rc.x + 10.0f, rc.y + rc.h - 24.0f, rc.w - 20.0f, 16.0f},
                               10.5f, FontWeight::Medium, true, white);
         } else {
-            Rect tb{rc.x + 12.0f, rc.y + 30.0f, rc.w - 24.0f, rc.h - 40.0f};
+            Rect tb{rc.x + 12.0f, rc.y + 32.0f, rc.w - 24.0f, rc.h - 42.0f};
             c.draw_text(item.text, tb, item.kind == ClipKind::Code ? 10.5f : 12.5f,
                         item.kind == ClipKind::Code ? FontWeight::Regular : FontWeight::Medium,
                         item.kind == ClipKind::Code, white, TextAlign::Left, true);
@@ -825,93 +896,259 @@ void draw_tab_clips(Canvas& c, const AppState& s, Rect content, std::vector<HitR
 
 void draw_tab_tray(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
-    Color emerald = tp.c_green;
 
-    uint64_t total_b = 0;
-    int dir_cnt = 0;
-    for (const auto& f : s.tray_files) {
-        if (f.is_directory) ++dir_cnt;
-        else total_b += f.size_bytes;
+    if (!s.tray.has_file) {
+        draw_text_vcenter(c, tr_text(lang, "Share File", "Dosya Gönder"),
+                          Rect{content.x, content.y, 200.0f, 22.0f}, 13.0f, FontWeight::SemiBold, false, white);
+        draw_text_vcenter(c, tr_text(lang, "Wi-Fi QR · Email", "Wi-Fi QR · E-posta"),
+                          Rect{content.x + content.w - 220.0f, content.y, 220.0f, 22.0f},
+                          11.0f, FontWeight::Regular, false, muted, TextAlign::Right);
+
+        Rect drop_card{content.x, content.y + 28.0f, content.w, content.h - 32.0f};
+        bool hi = s.file_drag_active || s.drop_flash_ttl > 0.0;
+        draw_glass_card(c, drop_card, 16.0f, hi, hi);
+
+        draw_text_vcenter(c, tr_text(lang, "Drop a file onto Piko to send it",
+                                     "Göndermek için bir dosyayı Piko'ya sürükleyin"),
+                          Rect{drop_card.x + 20.0f, drop_card.y + 28.0f, drop_card.w - 40.0f, 22.0f},
+                          14.5f, FontWeight::SemiBold, false, hi ? tp.hi : white, TextAlign::Center);
+        draw_text_vcenter(c, tr_text(lang, "Share via Wi-Fi QR (same or different network) or Email attachment.",
+                                     "Wi-Fi QR (aynı veya farklı ağ) ya da E-posta eki olarak gönderin."),
+                          Rect{drop_card.x + 24.0f, drop_card.y + 56.0f, drop_card.w - 48.0f, 18.0f},
+                          11.0f, FontWeight::Regular, false, muted, TextAlign::Center);
+
+        if (!s.tray.qr_error.empty()) {
+            draw_text_vcenter(c, s.tray.qr_error,
+                              Rect{drop_card.x + 24.0f, drop_card.y + 78.0f, drop_card.w - 48.0f, 16.0f},
+                              10.0f, FontWeight::Medium, false, tp.mid, TextAlign::Center);
+        }
+
+        Rect r_pick{drop_card.x + (drop_card.w - 152.0f) * 0.5f, drop_card.y + drop_card.h - 46.0f, 152.0f, 30.0f};
+        draw_pill_btn(c, r_pick, tr_text(lang, "+ Pick File", "+ Dosya Seç"),
+                      tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 11.5f);
+        add_hit(out_hits, r_pick, HitAction::TrayPickFile);
+        return;
     }
 
-    draw_text_vcenter(c, tr_text(lang, "Tray", "Tepsi"), Rect{content.x, content.y, 48.0f, 20.0f}, 13.0f, FontWeight::SemiBold, false, white);
-    std::string meta = std::to_string(s.tray_files.size()) + " " + tr_text(lang, "items", "öğe");
-    if (total_b > 0) meta += " · " + format_size_short(total_b);
-    else if (dir_cnt > 0) meta += " · " + std::to_string(dir_cnt) + " " + tr_text(lang, "folders", "klasör");
-    draw_text_vcenter(c, meta, Rect{content.x + 52.0f, content.y, 200.0f, 20.0f}, 11.5f, FontWeight::Regular, false, muted);
+    // Header bar with active file info & 2-mode switch (Wi-Fi QR | Email)
+    Rect fbadge{content.x, content.y + 1.0f, 36.0f, 24.0f};
+    c.fill_rounded_rect(fbadge, 7, 7, 7, 7, tp.pill_bg);
+    c.stroke_rounded_rect(fbadge, 7, 7, 7, 7, tp.border_strong, 1.0f);
+    draw_text_vcenter(c, s.tray.ext, fbadge, 8.5f, FontWeight::Bold, true, white, TextAlign::Center);
 
-    Rect r_clr{content.x + content.w - 70.0f, content.y, 70.0f, 20.0f};
-    draw_text_vcenter(c, tr_text(lang, "Clear all", "Temizle"), r_clr, 11.0f, FontWeight::Medium, false, muted, TextAlign::Right);
+    std::string fmeta = s.tray.file_name + "  ·  " + format_size_short(s.tray.size_bytes);
+    draw_text_vcenter(c, fmeta, Rect{content.x + 44.0f, content.y + 1.0f, std::max(80.0f, content.w - 294.0f), 24.0f},
+                      11.8f, FontWeight::SemiBold, false, white);
+
+    bool is_qr = (s.tray.mode == TrayShareMode::QrPhone);
+    bool is_em = (s.tray.mode == TrayShareMode::Email);
+
+    Rect r_mqr{content.x + content.w - 242.0f, content.y + 1.0f, 86.0f, 24.0f};
+    draw_pill_btn(c, r_mqr, tr_text(lang, "Wi-Fi QR", "Wi-Fi QR"),
+                  is_qr ? tp.pill_active_bg : tp.pill_bg,
+                  is_qr ? Color{0, 0, 0, 0} : tp.border,
+                  is_qr ? tp.pill_active_text : white, 10.2f);
+    add_hit(out_hits, r_mqr, HitAction::TraySetMode, 0);
+
+    Rect r_mem{content.x + content.w - 150.0f, content.y + 1.0f, 72.0f, 24.0f};
+    draw_pill_btn(c, r_mem, tr_text(lang, "Email", "E-posta"),
+                  is_em ? tp.pill_active_bg : tp.pill_bg,
+                  is_em ? Color{0, 0, 0, 0} : tp.border,
+                  is_em ? tp.pill_active_text : white, 10.2f);
+    add_hit(out_hits, r_mem, HitAction::TraySetMode, 1);
+
+    Rect r_chg{content.x + content.w - 72.0f, content.y + 1.0f, 42.0f, 24.0f};
+    draw_pill_btn(c, r_chg, "...", tp.pill_bg, tp.border, muted, 11.0f);
+    add_hit(out_hits, r_chg, HitAction::TrayPickFile);
+
+    Rect r_clr{content.x + content.w - 24.0f, content.y + 1.0f, 24.0f, 24.0f};
+    draw_pill_btn(c, r_clr, "×", tp.pill_bg, tp.border, muted, 12.0f);
     add_hit(out_hits, r_clr, HitAction::ClearTray);
 
-    Rect left_box{content.x, content.y + 28.0f, 384.0f, content.h - 30.0f};
-    bool highlight_drop = s.file_drag_active || s.drop_flash_ttl > 0.0;
-    c.fill_rounded_rect(left_box, 14, 14, 14, 14,
-                        s.file_drag_active ? emerald.with_alpha(0.14f) : tp.card);
-    c.stroke_rounded_rect(left_box, 14, 14, 14, 14,
-                          highlight_drop ? emerald.with_alpha(0.85f) : tp.border,
-                          highlight_drop ? 1.5f : 1.0f);
+    Rect body{content.x, content.y + 32.0f, content.w, content.h - 34.0f};
 
-    if (s.tray_files.empty()) {
-        draw_text_vcenter(c, tr_text(lang, "Drop files or folders here from Finder / Explorer",
-                                     "Dosya veya klasörleri buraya sürükleyip bırakın"),
-                          left_box, 12.0f, FontWeight::Regular, false, s.file_drag_active ? emerald : muted, TextAlign::Center);
-    } else {
-        float y = left_box.y + 12.0f;
-        for (int i = 0; i < static_cast<int>(s.tray_files.size()) && i < 4; ++i) {
-            const auto& f = s.tray_files[i];
-            Rect rr{left_box.x + 10.0f, y, left_box.w - 20.0f, 30.0f};
-            Color badge_bg = f.is_directory ? tp.c_amber.with_alpha(0.22f) : tp.pill_bg;
-            Color badge_fg = f.is_directory ? tp.c_amber : white;
-            c.fill_rounded_rect(Rect{rr.x, rr.y + 2.0f, 30.0f, 26.0f}, 6, 6, 6, 6, badge_bg);
-            draw_text_vcenter(c, f.ext, Rect{rr.x, rr.y + 2.0f, 30.0f, 26.0f}, 8.0f, FontWeight::Bold, true, badge_fg, TextAlign::Center);
-            draw_text_vcenter(c, f.name, Rect{rr.x + 38.0f, rr.y + 1.0f, rr.w - 68.0f, 15.0f}, 11.5f, FontWeight::SemiBold, false, white);
+    if (is_qr) {
+        float qr_card_sz = std::min(148.0f, body.h);
+        Rect qr_card{body.x, body.y + (body.h - qr_card_sz) * 0.5f, qr_card_sz, qr_card_sz};
+        c.fill_rounded_rect(qr_card, 14, 14, 14, 14, Color::rgba(255, 255, 255));
+        c.stroke_rounded_rect(qr_card, 14, 14, 14, 14, tp.border_strong, 1.0f);
 
-            std::string sub_f;
-            if (f.is_directory) {
-                sub_f = tr_text(lang, "Folder", "Klasör");
-                if (f.item_count >= 0) {
-                    sub_f += " · " + (f.item_count >= 100 ? std::string("99+") : std::to_string(f.item_count)) +
-                             " " + tr_text(lang, "items", "öğe");
+        if (s.tray.qr_uploading) {
+            draw_bouncing_dots(c, {qr_card.x + qr_card.w * 0.5f, qr_card.y + qr_card.h * 0.44f},
+                               3.2f, 8.0f, s.elapsed_anim_sec, Color::rgba(24, 24, 28));
+            draw_text_vcenter(c, tr_text(lang, "Uploading...", "Yükleniyor..."),
+                              Rect{qr_card.x + 8.0f, qr_card.y + qr_card.h * 0.56f, qr_card.w - 16.0f, 18.0f},
+                              10.2f, FontWeight::SemiBold, false, Color::rgba(56, 56, 62), TextAlign::Center);
+        } else if (s.tray.qr_active && s.tray.qr_size > 0 &&
+            s.tray.qr_modules.size() == static_cast<size_t>(s.tray.qr_size * s.tray.qr_size)) {
+            float pad = 10.0f;
+            float avail = qr_card_sz - pad * 2.0f;
+            float cell = avail / static_cast<float>(s.tray.qr_size);
+            Color dark_mod = Color::rgba(10, 10, 12);
+            for (int y = 0; y < s.tray.qr_size; ++y) {
+                for (int x = 0; x < s.tray.qr_size; ++x) {
+                    if (s.tray.qr_modules[static_cast<size_t>(y * s.tray.qr_size + x)] != 0) {
+                        Rect mr{
+                            qr_card.x + pad + static_cast<float>(x) * cell,
+                            qr_card.y + pad + static_cast<float>(y) * cell,
+                            cell + 0.35f,
+                            cell + 0.35f
+                        };
+                        c.fill_rounded_rect(mr, 0, 0, 0, 0, dark_mod);
+                    }
                 }
-            } else {
-                sub_f = format_size_short(f.size_bytes);
             }
-            draw_text_vcenter(c, sub_f, Rect{rr.x + 38.0f, rr.y + 16.0f, rr.w - 68.0f, 13.0f}, 9.5f, FontWeight::Regular, false, muted);
-            add_hit(out_hits, Rect{rr.x, rr.y, rr.w - 24.0f, rr.h}, HitAction::RevealTrayFile, i);
+        } else {
+            draw_text_vcenter(c, s.tray.qr_active ? "..." : tr_text(lang, "Paused", "Durduruldu"),
+                              qr_card, 11.5f, FontWeight::SemiBold, false, Color::rgba(56, 56, 62), TextAlign::Center);
+        }
 
-            Rect r_rm{rr.x + rr.w - 20.0f, rr.y + 5.0f, 20.0f, 20.0f};
-            draw_text_vcenter(c, "×", r_rm, 13.0f, FontWeight::Bold, false, muted, TextAlign::Center);
-            add_hit(out_hits, r_rm, HitAction::RemoveTrayFile, i);
-            y += 34.0f;
+        float ix = qr_card.x + qr_card.w + 14.0f;
+        Rect info{ix, body.y, body.x + body.w - ix, body.h};
+        draw_glass_card(c, info, 15.0f, false, s.tray.qr_active);
+
+        // Network mode sub-toggle: Same Network (Fast) vs Different Network (Slow)
+        Rect net_seg{info.x + 14.0f, info.y + 11.0f, info.w - 28.0f, 25.0f};
+        c.fill_rounded_rect(net_seg, 12.5f, 12.5f, 12.5f, 12.5f, tp.input_bg);
+        c.stroke_rounded_rect(net_seg, 12.5f, 12.5f, 12.5f, 12.5f, tp.border, 1.0f);
+        float half_n = (net_seg.w - 6.0f) * 0.5f;
+        Rect r_lan{net_seg.x + 2.0f, net_seg.y + 2.0f, half_n, net_seg.h - 4.0f};
+        Rect r_net{net_seg.x + 4.0f + half_n, net_seg.y + 2.0f, half_n, net_seg.h - 4.0f};
+        if (!s.tray.qr_internet_mode) {
+            c.fill_rounded_rect(r_lan, 10.5f, 10.5f, 10.5f, 10.5f, tp.pill_active_bg);
+        } else {
+            c.fill_rounded_rect(r_net, 10.5f, 10.5f, 10.5f, 10.5f, tp.pill_active_bg);
+        }
+        draw_text_vcenter(c, tr_text(lang, "Same Network (Fast)", "Aynı Ağ (Hızlı)"), r_lan,
+                          9.8f, FontWeight::SemiBold, false,
+                          !s.tray.qr_internet_mode ? tp.pill_active_text : muted, TextAlign::Center);
+        draw_text_vcenter(c, tr_text(lang, "Different Network (Slow)", "Farklı Ağ (Yavaş)"), r_net,
+                          9.8f, FontWeight::SemiBold, false,
+                          s.tray.qr_internet_mode ? tp.pill_active_text : muted, TextAlign::Center);
+        add_hit(out_hits, r_lan, HitAction::TraySetQrNetworkMode, 0);
+        add_hit(out_hits, r_net, HitAction::TraySetQrNetworkMode, 1);
+
+        draw_text_vcenter(c, s.tray.qr_internet_mode
+                                 ? tr_text(lang, "Works from any different network · 1-hour temporary link.",
+                                           "Farklı ağdan okutulabilir · 1 saatlik geçici link.")
+                                 : tr_text(lang, "Instant local transfer · Keep both devices on the same Wi-Fi.",
+                                           "Anında yerel aktarım · İki cihaz aynı Wi-Fi ağında olmalıdır."),
+                          Rect{info.x + 14.0f, info.y + 41.0f, info.w - 28.0f, 16.0f},
+                          9.8f, FontWeight::Regular, false, muted);
+
+        if (!s.tray.qr_url.empty()) {
+            Rect r_url{info.x + 14.0f, info.y + 62.0f, info.w - 28.0f, 26.0f};
+            c.fill_rounded_rect(r_url, 8, 8, 8, 8, tp.input_bg);
+            c.stroke_rounded_rect(r_url, 8, 8, 8, 8, tp.border, 1.0f);
+            draw_text_vcenter(c, s.tray.qr_url, r_url.inset(10.0f, 0.0f), 9.8f, FontWeight::Medium, true, white);
+            add_hit(out_hits, r_url, HitAction::TrayCopyQrUrl);
+        }
+
+        if (!s.tray.qr_error.empty()) {
+            draw_text_vcenter(c, s.tray.qr_error, Rect{info.x + 14.0f, info.y + 92.0f, info.w - 28.0f, 16.0f},
+                              9.8f, FontWeight::Medium, false, tp.mid);
+        }
+
+        float by = info.y + info.h - 36.0f;
+        c.fill_circle({info.x + 20.0f, by + 13.0f}, 3.5f, (s.tray.qr_active || s.tray.qr_uploading) ? tp.hi : tp.soft);
+        std::string st_txt;
+        if (s.tray.qr_uploading) {
+            st_txt = tr_text(lang, "Uploading temporary link...", "Geçici link oluşturuluyor...");
+        } else if (s.tray.qr_internet_mode) {
+            st_txt = s.tray.qr_active ? tr_text(lang, "QR ready (1h)", "QR hazır (1 saat)")
+                                      : tr_text(lang, "Ready to upload", "Yüklemeye hazır");
+        } else {
+            st_txt = s.tray.qr_active
+                         ? (tr_text(lang, "Sharing active", "Paylaşım aktif") +
+                            (s.tray.qr_downloads > 0
+                                 ? (" · " + std::to_string(s.tray.qr_downloads) + "× " + tr_text(lang, "downloaded", "indirildi"))
+                                 : ""))
+                         : tr_text(lang, "Sharing paused", "Paylaşım durduruldu");
+        }
+        draw_text_vcenter(c, st_txt, Rect{info.x + 30.0f, by, std::max(60.0f, info.w - 216.0f), 26.0f},
+                          10.2f, FontWeight::Medium, false, s.tray.qr_active ? white : muted);
+
+        if (!s.tray.qr_url.empty()) {
+            Rect r_cp{info.x + info.w - 180.0f, by, 82.0f, 26.0f};
+            draw_pill_btn(c, r_cp, tr_text(lang, "Copy URL", "Link Kopyala"), tp.pill_bg, tp.border, white, 9.8f);
+            add_hit(out_hits, r_cp, HitAction::TrayCopyQrUrl);
+        }
+        Rect r_tog{info.x + info.w - 92.0f, by, 78.0f, 26.0f};
+        std::string tog_lbl = s.tray.qr_internet_mode
+                                  ? tr_text(lang, "Refresh", "Yenile")
+                                  : (s.tray.qr_active ? tr_text(lang, "Stop", "Durdur") : tr_text(lang, "Start", "Başlat"));
+        bool act_style = !s.tray.qr_active;
+        draw_pill_btn(c, r_tog, tog_lbl,
+                      act_style ? tp.pill_active_bg : tp.pill_bg,
+                      act_style ? Color{0, 0, 0, 0} : tp.border,
+                      act_style ? tp.pill_active_text : white, 10.2f);
+        add_hit(out_hits, r_tog, HitAction::TrayToggleQr);
+    } else {
+        Rect ecard = body;
+        draw_glass_card(c, ecard, 15.0f, false, false);
+
+        draw_text_vcenter(c, tr_text(lang, "Send file as an email attachment", "Dosyayı e-posta eki olarak gönder"),
+                          Rect{ecard.x + 16.0f, ecard.y + 14.0f, ecard.w - 180.0f, 20.0f},
+                          13.0f, FontWeight::SemiBold, false, white);
+
+        if (s.settings.gmail_email.empty() || s.settings.gmail_app_password.empty()) {
+            Rect r_cfg{ecard.x + ecard.w - 164.0f, ecard.y + 12.0f, 148.0f, 24.0f};
+            draw_pill_btn(c, r_cfg, tr_text(lang, "Setup Gmail →", "Gmail Bağla →"),
+                          tp.pill_bg, tp.border_strong, white, 10.0f);
+            add_hit(out_hits, r_cfg, HitAction::OpenGmailSettings);
+        } else {
+            draw_text_vcenter(c, tr_text(lang, "From: ", "Gönderen: ") + s.settings.gmail_email,
+                              Rect{ecard.x + ecard.w - 250.0f, ecard.y + 14.0f, 234.0f, 20.0f},
+                              10.0f, FontWeight::Regular, false, muted, TextAlign::Right);
+        }
+
+        draw_text_vcenter(c, tr_text(lang, "To:", "Alıcı:"),
+                          Rect{ecard.x + 16.0f, ecard.y + 50.0f, 52.0f, 28.0f}, 11.5f, FontWeight::Medium, false, muted);
+
+        Color sel_fill = tp.text.with_alpha(0.20f);
+        Rect r_to{ecard.x + 70.0f, ecard.y + 50.0f, ecard.w - 86.0f, 28.0f};
+        c.fill_rounded_rect(r_to, 9, 9, 9, 9,
+                            (s.focused_text_field == 10 && s.text_select_all) ? sel_fill : tp.input_bg);
+        c.stroke_rounded_rect(r_to, 9, 9, 9, 9,
+                              s.focused_text_field == 10 ? tp.border_strong : tp.border, 1.0f);
+        std::string to_disp = s.tray.email_to.empty()
+                                  ? tr_text(lang, "recipient@example.com", "alici@ornek.com")
+                                  : (s.tray.email_to + (s.focused_text_field == 10 ? "|" : ""));
+        draw_text_vcenter(c, to_disp, r_to.inset(10.0f, 0.0f), 11.0f, FontWeight::Regular, false,
+                          s.tray.email_to.empty() ? muted : white);
+        add_hit(out_hits, r_to, HitAction::TrayEditEmailTo);
+
+        float by = ecard.y + ecard.h - 42.0f;
+        Rect r_send{ecard.x + ecard.w - 146.0f, by, 130.0f, 28.0f};
+        draw_pill_btn(c, r_send,
+                      s.tray.email_sending ? tr_text(lang, "Sending...", "Gönderiliyor...")
+                                           : tr_text(lang, "Send Email", "E-posta Gönder"),
+                      tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 11.0f);
+        if (!s.tray.email_sending) {
+            add_hit(out_hits, r_send, HitAction::TraySendEmail);
+        }
+
+        if (!s.tray.email_status.empty()) {
+            Color stc = (s.tray.email_sending || s.tray.email_sent_ok) ? white : tp.mid;
+            draw_text_vcenter(c, s.tray.email_status,
+                              Rect{ecard.x + 16.0f, by, ecard.w - 174.0f, 28.0f},
+                              10.5f, FontWeight::Medium, false, stc);
+        } else {
+            draw_text_vcenter(c, tr_text(lang, "Attachment: ", "Ek: ") + s.tray.file_name,
+                              Rect{ecard.x + 16.0f, by, ecard.w - 174.0f, 28.0f},
+                              10.5f, FontWeight::Regular, false, muted);
         }
     }
-
-    Rect right_box{left_box.x + left_box.w + 12.0f, left_box.y, content.w - left_box.w - 12.0f, left_box.h};
-    c.fill_rounded_rect(right_box, 14, 14, 14, 14, tp.card);
-    c.stroke_rounded_rect(right_box, 14, 14, 14, 14, tp.border, 1.0f);
-    draw_text_vcenter(c, tr_text(lang, "File Shelf", "Dosya Rafı"), Rect{right_box.x + 14.0f, right_box.y + 12.0f, right_box.w - 28.0f, 18.0f},
-                      13.0f, FontWeight::SemiBold, false, white);
-    c.draw_text(tr_text(lang, "Click any item to reveal, or copy all paths.", "Öğeye tıklayarak gösterin veya yolları kopyalayın."),
-                Rect{right_box.x + 14.0f, right_box.y + 34.0f, right_box.w - 28.0f, 36.0f},
-                10.5f, FontWeight::Regular, false, muted, TextAlign::Left, true);
-
-    Rect r_cp{right_box.x + 14.0f, right_box.y + right_box.h - 40.0f, right_box.w - 28.0f, 28.0f};
-    draw_pill_btn(c, r_cp, tr_text(lang, "Copy paths", "Yolları Kopyala"), tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 11.0f);
-    add_hit(out_hits, r_cp, HitAction::CopyTrayPaths);
 }
 
 void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
-    Color coral = tp.c_red;
-    Color blue = tp.c_blue;
-    Color on_coral = Color::rgba(255, 255, 255);
 
     Rect r_wl{content.x, content.y, 16.0f, 26.0f};
     draw_text_vcenter(c, "<", r_wl, 12.0f, FontWeight::Bold, false, muted, TextAlign::Center);
@@ -925,9 +1162,9 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
                           9.0f, FontWeight::Medium, false, muted, TextAlign::Center);
         bool sel = (day_num == s.selected_day);
         Rect rd{dx, content.y + 10.0f, 28.0f, 20.0f};
-        if (sel) c.fill_circle({rd.x + 14.0f, rd.y + 10.0f}, 10.0f, coral);
+        if (sel) c.fill_circle({rd.x + 14.0f, rd.y + 10.0f}, 10.0f, tp.pill_active_bg);
         draw_text_vcenter(c, std::to_string(day_num), rd, 11.0f, sel ? FontWeight::Bold : FontWeight::SemiBold, true,
-                          sel ? on_coral : white, TextAlign::Center);
+                          sel ? tp.pill_active_text : white, TextAlign::Center);
         add_hit(out_hits, Rect{dx, content.y, 28.0f, 32.0f}, HitAction::SelectCalendarDay, day_num);
     }
 
@@ -936,14 +1173,16 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
     add_hit(out_hits, r_wr, HitAction::ShiftCalendarWeek, 7);
 
     Rect r_seg{content.x + content.w - 134.0f, content.y + 2.0f, 102.0f, 24.0f};
-    c.fill_rounded_rect(r_seg, 12, 12, 12, 12, tp.card);
+    c.fill_rounded_rect(r_seg, 12, 12, 12, 12, tp.input_bg);
     c.stroke_rounded_rect(r_seg, 12, 12, 12, 12, tp.border, 1.0f);
     Rect r_day{r_seg.x + 2.0f, r_seg.y + 2.0f, 48.0f, 20.0f};
     Rect r_mon{r_seg.x + 52.0f, r_seg.y + 2.0f, 48.0f, 20.0f};
     if (!s.calendar_month_view) c.fill_rounded_rect(r_day, 10, 10, 10, 10, tp.nav_active_bg);
     else c.fill_rounded_rect(r_mon, 10, 10, 10, 10, tp.nav_active_bg);
-    draw_text_vcenter(c, tr_text(lang, "Day", "Gün"), r_day, 10.5f, FontWeight::SemiBold, false, !s.calendar_month_view ? white : muted, TextAlign::Center);
-    draw_text_vcenter(c, tr_text(lang, "Month", "Ay"), r_mon, 10.5f, FontWeight::SemiBold, false, s.calendar_month_view ? white : muted, TextAlign::Center);
+    draw_text_vcenter(c, tr_text(lang, "Day", "Gün"), r_day, 10.5f, FontWeight::SemiBold, false,
+                      !s.calendar_month_view ? tp.pill_active_text : muted, TextAlign::Center);
+    draw_text_vcenter(c, tr_text(lang, "Month", "Ay"), r_mon, 10.5f, FontWeight::SemiBold, false,
+                      s.calendar_month_view ? tp.pill_active_text : muted, TextAlign::Center);
     add_hit(out_hits, r_day, HitAction::ToggleCalendarView, 0);
     add_hit(out_hits, r_mon, HitAction::ToggleCalendarView, 1);
 
@@ -955,8 +1194,7 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
 
     if (s.calendar_adding_event) {
         Rect r_bar{content.x, content.y + 38.0f, content.w, 34.0f};
-        c.fill_rounded_rect(r_bar, 12, 12, 12, 12, tp.card);
-        c.stroke_rounded_rect(r_bar, 12, 12, 12, 12, tp.border, 1.0f);
+        draw_glass_card(c, r_bar, 12.0f, false, false);
 
         Rect r_t{r_bar.x + 8.0f, r_bar.y + 5.0f, 290.0f, 24.0f};
         c.fill_rounded_rect(r_t, 7, 7, 7, 7, tp.input_bg);
@@ -977,9 +1215,8 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
         return;
     }
 
-    Rect left_ev{content.x, content.y + 38.0f, 172.0f, content.h - 40.0f};
-    c.fill_rounded_rect(left_ev, 14, 14, 14, 14, tp.card);
-    c.stroke_rounded_rect(left_ev, 14, 14, 14, 14, tp.border, 1.0f);
+    Rect left_ev{content.x, content.y + 38.0f, 180.0f, content.h - 40.0f};
+    draw_glass_card(c, left_ev, 14.0f, false, false);
 
     const CalendarEvent* next_ev = nullptr;
     for (const auto& ev : s.events) {
@@ -989,41 +1226,42 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
     }
 
     if (next_ev) {
-        c.fill_circle({left_ev.x + 20.0f, left_ev.y + 22.0f}, 9.0f, blue);
-        draw_text_vcenter(c, tr_text(lang, "Starts in", "Başlangıç"), Rect{left_ev.x + 34.0f, left_ev.y + 10.0f, 96.0f, 12.0f},
+        c.fill_circle({left_ev.x + 20.0f, left_ev.y + 22.0f}, 8.5f, tp.pill_bg);
+        c.stroke_circle({left_ev.x + 20.0f, left_ev.y + 22.0f}, 8.5f, tp.border_strong, 1.0f);
+        c.fill_circle({left_ev.x + 20.0f, left_ev.y + 22.0f}, 3.0f, tp.hi);
+        draw_text_vcenter(c, tr_text(lang, "Starts in", "Başlangıç"), Rect{left_ev.x + 34.0f, left_ev.y + 10.0f, 110.0f, 12.0f},
                           9.5f, FontWeight::Regular, false, muted);
         int diff_m = std::max(0, next_ev->start_min - s.current_minute_of_day);
         std::string cd = (diff_m >= 60)
                              ? (std::to_string(diff_m / 60) + "h " + std::to_string(diff_m % 60) + "m")
                              : format_mmss(diff_m * 60);
-        draw_text_vcenter(c, cd, Rect{left_ev.x + 34.0f, left_ev.y + 22.0f, 96.0f, 16.0f},
+        draw_text_vcenter(c, cd, Rect{left_ev.x + 34.0f, left_ev.y + 22.0f, 110.0f, 16.0f},
                           13.5f, FontWeight::Bold, false, white);
-        draw_text_vcenter(c, next_ev->title, Rect{left_ev.x + 12.0f, left_ev.y + 44.0f, left_ev.w - 24.0f, 18.0f},
+        draw_text_vcenter(c, next_ev->title, Rect{left_ev.x + 12.0f, left_ev.y + 46.0f, left_ev.w - 24.0f, 18.0f},
                           12.5f, FontWeight::SemiBold, false, white);
         draw_text_vcenter(c, format_hhmm(next_ev->start_min) + " - " + format_hhmm(next_ev->end_min),
-                          Rect{left_ev.x + 12.0f, left_ev.y + 62.0f, left_ev.w - 24.0f, 14.0f}, 10.0f, FontWeight::Regular, true, muted);
-        Rect r_join{left_ev.x + 12.0f, left_ev.y + left_ev.h - 30.0f, 64.0f, 22.0f};
+                          Rect{left_ev.x + 12.0f, left_ev.y + 66.0f, left_ev.w - 24.0f, 14.0f}, 10.0f, FontWeight::Regular, true, muted);
+        Rect r_join{left_ev.x + 12.0f, left_ev.y + left_ev.h - 32.0f, 68.0f, 22.0f};
         draw_pill_btn(c, r_join, tr_text(lang, "Join", "Katıl"), tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 10.5f);
         add_hit(out_hits, r_join, HitAction::JoinCalendarEvent);
     } else {
-        draw_text_vcenter(c, tr_text(lang, "No events", "Etkinlik yok"), Rect{left_ev.x + 12.0f, left_ev.y + 38.0f, left_ev.w - 24.0f, 18.0f},
+        draw_text_vcenter(c, tr_text(lang, "No events", "Etkinlik yok"), Rect{left_ev.x + 12.0f, left_ev.y + 44.0f, left_ev.w - 24.0f, 18.0f},
                           12.0f, FontWeight::SemiBold, false, muted, TextAlign::Center);
     }
 
     Rect right_cal{left_ev.x + left_ev.w + 10.0f, left_ev.y, content.w - left_ev.w - 10.0f, left_ev.h};
-    c.fill_rounded_rect(right_cal, 14, 14, 14, 14, tp.card);
-    c.stroke_rounded_rect(right_cal, 14, 14, 14, 14, tp.border, 1.0f);
+    draw_glass_card(c, right_cal, 14.0f, false, false);
 
     if (s.calendar_month_view) {
         for (int d = 1; d <= 31; ++d) {
             int col = (d - 1) % 7;
             int row = (d - 1) / 7;
             float cx = right_cal.x + 22.0f + static_cast<float>(col) * ((right_cal.w - 44.0f) / 6.0f);
-            float cy = right_cal.y + 18.0f + static_cast<float>(row) * 19.0f;
-            if (d == s.selected_day) c.fill_circle({cx, cy}, 8.5f, coral);
+            float cy = right_cal.y + 20.0f + static_cast<float>(row) * 20.0f;
+            if (d == s.selected_day) c.fill_circle({cx, cy}, 8.5f, tp.pill_active_bg);
             draw_text_vcenter(c, std::to_string(d), Rect{cx - 12.0f, cy - 8.0f, 24.0f, 16.0f},
                               10.0f, d == s.selected_day ? FontWeight::Bold : FontWeight::Regular, true,
-                              d == s.selected_day ? on_coral : white, TextAlign::Center);
+                              d == s.selected_day ? tp.pill_active_text : white, TextAlign::Center);
             add_hit(out_hits, Rect{cx - 14.0f, cy - 9.0f, 28.0f, 18.0f}, HitAction::SelectCalendarDay, d);
         }
         return;
@@ -1031,10 +1269,10 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
 
     int start_hr = std::max(0, std::min(20, (s.current_minute_of_day / 60) - 1));
     float mins_since_start = static_cast<float>(std::max(0, std::min(180, s.current_minute_of_day - start_hr * 60)));
-    float now_y = right_cal.y + 14.0f + (mins_since_start / 60.0f) * 24.0f;
+    float now_y = right_cal.y + 16.0f + (mins_since_start / 60.0f) * 26.0f;
 
     for (int i = 0; i < 4; ++i) {
-        float ry = right_cal.y + 14.0f + static_cast<float>(i) * 24.0f;
+        float ry = right_cal.y + 16.0f + static_cast<float>(i) * 26.0f;
         char hbuf[8];
         std::snprintf(hbuf, sizeof(hbuf), "%02d:00", start_hr + i);
         if (std::fabs(ry - now_y) >= 12.0f) {
@@ -1046,53 +1284,48 @@ void draw_tab_calendar(Canvas& c, const AppState& s, Rect content, std::vector<H
     for (const auto& ev : s.events) {
         if (ev.day_of_month != s.selected_day) continue;
         float ev_mins = static_cast<float>(std::max(0, std::min(195, ev.start_min - start_hr * 60)));
-        float ey = right_cal.y + 14.0f + (ev_mins / 60.0f) * 24.0f;
+        float ey = right_cal.y + 16.0f + (ev_mins / 60.0f) * 26.0f;
         if (ey > right_cal.y + right_cal.h - 22.0f) ey = right_cal.y + right_cal.h - 22.0f;
-        Color bar_bg = (ev.color_index == 1) ? tp.c_green.with_alpha(0.18f) : blue.with_alpha(0.18f);
-        Color bar_ln = (ev.color_index == 1) ? tp.c_green : blue;
-        Rect eb{right_cal.x + 56.0f, ey, right_cal.w - 70.0f, 19.0f};
-        c.fill_rounded_rect(eb, 6, 6, 6, 6, bar_bg);
-        c.fill_rounded_rect(Rect{eb.x, eb.y + 2.0f, 3.0f, eb.h - 4.0f}, 1.5f, 1.5f, 1.5f, 1.5f, bar_ln);
+        Rect eb{right_cal.x + 56.0f, ey, right_cal.w - 70.0f, 20.0f};
+        c.fill_rounded_rect(eb, 6, 6, 6, 6, tp.card_alt);
+        c.fill_rounded_rect(Rect{eb.x, eb.y + 2.0f, 3.0f, eb.h - 4.0f}, 1.5f, 1.5f, 1.5f, 1.5f,
+                            (ev.color_index == 1) ? tp.mid : tp.hi);
         draw_text_vcenter(c, ev.title + " · " + format_hhmm(ev.start_min),
                           Rect{eb.x + 10.0f, eb.y, eb.w - 16.0f, eb.h}, 10.5f, FontWeight::SemiBold, false, white);
     }
 
-    c.fill_rounded_rect(Rect{right_cal.x + 8.0f, now_y - 7.0f, 40.0f, 14.0f}, 7, 7, 7, 7, coral);
+    c.fill_rounded_rect(Rect{right_cal.x + 8.0f, now_y - 7.0f, 40.0f, 14.0f}, 7, 7, 7, 7, tp.pill_active_bg);
     draw_text_vcenter(c, s.clock_text, Rect{right_cal.x + 8.0f, now_y - 7.0f, 40.0f, 14.0f},
-                      8.5f, FontWeight::Bold, true, on_coral, TextAlign::Center);
-    c.draw_line({right_cal.x + 52.0f, now_y}, {right_cal.x + right_cal.w - 10.0f, now_y}, coral, 1.2f);
+                      8.5f, FontWeight::Bold, true, tp.pill_active_text, TextAlign::Center);
+    c.draw_line({right_cal.x + 52.0f, now_y}, {right_cal.x + right_cal.w - 10.0f, now_y}, tp.hi, 1.2f);
 }
 
 void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits, DrawMetrics* out_metrics) {
     if (out_metrics) out_metrics->mail_max_scroll = 0.0f;
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
     Color dim = tp.dim;
-    Color blue = tp.c_blue;
-    Color amber = tp.c_amber;
-    Color red = tp.c_red;
 
-    draw_text_vcenter(c, tr_text(lang, "Mail", "Posta"), Rect{content.x, content.y, 46.0f, 20.0f}, 13.0f, FontWeight::SemiBold, false, white);
     std::string acct = s.mail.configured
                            ? s.mail.account_email
                            : tr_text(lang, "Not connected", "Bağlı değil");
-    draw_text_vcenter(c, acct, Rect{content.x + 48.0f, content.y, 160.0f, 20.0f}, 10.5f, FontWeight::Regular, false, muted);
+    draw_text_vcenter(c, acct, Rect{content.x, content.y, 196.0f, 20.0f}, 11.0f, FontWeight::Medium, false, muted);
 
     if (s.mail.configured && s.mail.connected && s.is_online) {
         std::string tod_s = std::string(tr_text(lang, "Today: ", "Bugün: ")) + std::to_string(s.mail.today_unread);
         bool has_new = (s.mail.today_unread > 0);
-        Rect r_tod{content.x + 214.0f, content.y - 1.0f, 88.0f, 22.0f};
+        Rect r_tod{content.x + 206.0f, content.y - 1.0f, 88.0f, 22.0f};
         draw_pill_btn(c, r_tod, tod_s,
-                      has_new ? blue.with_alpha(0.16f) : tp.pill_bg,
-                      has_new ? blue.with_alpha(0.55f) : tp.border,
-                      has_new ? white : muted, 10.0f, FontWeight::SemiBold);
+                      has_new ? tp.pill_active_bg : tp.pill_bg,
+                      has_new ? Color{0, 0, 0, 0} : tp.border,
+                      has_new ? tp.pill_active_text : muted, 10.0f, FontWeight::SemiBold);
         add_hit(out_hits, r_tod, HitAction::OpenMailFilter, 1);
 
         std::string un_s = std::string(tr_text(lang, "Unread: ", "Okunmamış: ")) +
                            format_compact_count(s.mail.unread_count, lang);
-        Rect r_unr{content.x + 308.0f, content.y - 1.0f, 118.0f, 22.0f};
+        Rect r_unr{content.x + 300.0f, content.y - 1.0f, 118.0f, 22.0f};
         draw_pill_btn(c, r_unr, un_s, tp.pill_bg, tp.border, white, 10.0f, FontWeight::Medium);
         add_hit(out_hits, r_unr, HitAction::OpenMailFilter, 0);
     }
@@ -1102,22 +1335,21 @@ void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
     add_hit(out_hits, r_open, HitAction::OpenMailUrl);
 
     if (!s.is_online) {
-        draw_offline_panel(c, Rect{content.x, content.y + 28.0f, content.w, content.h - 28.0f}, lang, s.settings.surface_theme);
+        draw_offline_panel(c, Rect{content.x, content.y + 28.0f, content.w, content.h - 28.0f}, lang);
         return;
     }
 
     if (!s.mail.configured) {
-        Rect box{content.x, content.y + 28.0f, content.w, content.h - 62.0f};
-        c.fill_rounded_rect(box, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(box, 14, 14, 14, 14, tp.border, 1.0f);
+        Rect box{content.x, content.y + 28.0f, content.w, content.h - 64.0f};
+        draw_glass_card(c, box, 15.0f, false, false);
         draw_eye_disc(c, {box.x + 44.0f, box.y + box.h * 0.5f}, 42.0f, MascotMood::Idle, false,
-                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true, s.settings.surface_theme);
+                      {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true);
         draw_text_vcenter(c, tr_text(lang, "Connect Gmail locally for unread counts",
                                      "Okunmamış sayılar için Gmail'i yerelde bağlayın"),
-                          Rect{box.x + 76.0f, box.y + 18.0f, box.w - 216.0f, 20.0f}, 12.0f, FontWeight::SemiBold, false, white);
+                          Rect{box.x + 78.0f, box.y + box.h * 0.5f - 22.0f, box.w - 226.0f, 20.0f}, 12.5f, FontWeight::SemiBold, false, white);
         draw_text_vcenter(c, tr_text(lang, "Connects locally with a 16-char Google App Password.",
                                      "16 haneli Google Uygulama Şifresi ile yerelde bağlanır."),
-                          Rect{box.x + 76.0f, box.y + 42.0f, box.w - 216.0f, 18.0f}, 10.5f, FontWeight::Regular, false, muted);
+                          Rect{box.x + 78.0f, box.y + box.h * 0.5f + 2.0f, box.w - 226.0f, 18.0f}, 10.5f, FontWeight::Regular, false, muted);
         Rect r_conn{box.x + box.w - 134.0f, box.y + box.h * 0.5f - 14.0f, 118.0f, 28.0f};
         draw_pill_btn(c, r_conn, tr_text(lang, "Connect Gmail", "Gmail Bağla"), tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 11.0f);
         add_hit(out_hits, r_conn, HitAction::OpenGmailSettings);
@@ -1135,44 +1367,38 @@ void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
 
     if (s.mail.recent.empty()) {
         Rect area{content.x, top_y, content.w, stack_h};
-        c.fill_rounded_rect(area, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(area, 14, 14, 14, 14, tp.border, 1.0f);
+        draw_glass_card(c, area, 15.0f, false, false);
         if (s.mail.loading) {
-            draw_bouncing_dots(c, {area.x + area.w * 0.5f, area.y + area.h * 0.42f}, 3.2f, 8.0f, s.elapsed_anim_sec, blue);
+            draw_bouncing_dots(c, {area.x + area.w * 0.5f, area.y + area.h * 0.42f}, 3.2f, 8.0f, s.elapsed_anim_sec, tp.hi);
             draw_text_vcenter(c, tr_text(lang, "Syncing latest messages...", "Son postalar alınıyor..."),
                               Rect{area.x + 24.0f, area.y + area.h * 0.56f, area.w - 48.0f, 22.0f},
                               12.0f, FontWeight::Medium, false, muted, TextAlign::Center);
         } else {
             draw_eye_disc(c, {area.x + area.w * 0.5f, area.y + area.h * 0.40f}, 34.0f, MascotMood::Happy, false,
-                          {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true, s.settings.surface_theme);
+                          {s.eye_x_spring.value, s.eye_y_spring.value}, s.elapsed_anim_sec, true);
             draw_text_vcenter(c, tr_text(lang, "No Primary messages", "Birincil gelen kutusunda mesaj yok"),
                               Rect{area.x + 24.0f, area.y + area.h * 0.62f, area.w - 48.0f, 22.0f},
                               12.0f, FontWeight::Medium, false, muted, TextAlign::Center);
         }
         if (!s.mail.error.empty()) {
             draw_text_vcenter(c, s.mail.error, Rect{content.x, bar_y, content.w - 252.0f, 24.0f},
-                              10.5f, FontWeight::Regular, false, red);
+                              10.5f, FontWeight::Regular, false, tp.mid);
         }
     } else {
-        // Featured Latest Email
         const MailMessage& msg0 = s.mail.recent.front();
         float feat_w = std::round(content.w * 0.54f);
         Rect r_feat{content.x, top_y, feat_w, full_h};
         bool hov0 = (s.hovered_action == HitAction::OpenMailMessage && s.hovered_param == 0);
-        c.fill_rounded_rect(r_feat, 14, 14, 14, 14, hov0 ? tp.card_hover : tp.card);
-        c.fill_radial_glow({r_feat.x + 64.0f, r_feat.y + 22.0f}, 160.0f,
-                           blue.with_alpha(hov0 ? 0.14f : 0.08f), Color{0, 0, 0, 0});
-        c.stroke_rounded_rect(r_feat, 14, 14, 14, 14,
-                              hov0 ? blue.with_alpha(0.55f) : tp.border, 1.0f);
+        draw_glass_card(c, r_feat, 15.0f, hov0, hov0);
 
-        c.fill_circle({r_feat.x + 18.0f, r_feat.y + 18.0f}, 3.2f, blue);
+        c.fill_circle({r_feat.x + 18.0f, r_feat.y + 18.0f}, 3.0f, tp.hi);
         Rect r_lat{r_feat.x + 26.0f, r_feat.y + 10.0f, 76.0f, 16.0f};
         draw_pill_btn(c, r_lat, tr_text(lang, "LATEST", "SON GELEN"),
                       tp.pill_bg, tp.border, white, 8.5f, FontWeight::Bold);
         if (msg0.unread) {
             Rect r_un{r_feat.x + 108.0f, r_feat.y + 10.0f, 68.0f, 16.0f};
             draw_pill_btn(c, r_un, tr_text(lang, "Unread", "Okunmadı"),
-                          blue.with_alpha(0.20f), blue.with_alpha(0.55f), blue, 8.5f, FontWeight::SemiBold);
+                          tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 8.5f, FontWeight::SemiBold);
         }
         std::string t0 = format_mail_time(msg0.timestamp_epoch, lang);
         std::string rt0 = t0.empty() ? "↗" : (t0 + " ↗");
@@ -1180,12 +1406,11 @@ void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
                           10.0f, FontWeight::Medium, false, hov0 ? white : muted, TextAlign::Right);
 
         Point av_c{r_feat.x + 26.0f, r_feat.y + 46.0f};
-        Color av_col = avatar_color_for_sender(msg0.sender_name);
-        c.fill_circle(av_c, 12.0f, av_col.with_alpha(tp.is_light ? 0.88f : 0.28f));
-        c.stroke_circle(av_c, 12.0f, av_col.with_alpha(0.75f), 1.0f);
+        c.fill_circle(av_c, 12.0f, tp.card_hover);
+        c.stroke_circle(av_c, 12.0f, tp.border_strong, 1.0f);
         draw_text_vcenter(c, first_utf8_glyph_upper(msg0.sender_name),
                           Rect{av_c.x - 12.0f, av_c.y - 12.0f, 24.0f, 24.0f},
-                          11.0f, FontWeight::Bold, false, Color::rgba(255, 255, 255), TextAlign::Center);
+                          11.0f, FontWeight::Bold, false, tp.hi, TextAlign::Center);
 
         std::string sname0 = msg0.sender_name.empty() ? tr_text(lang, "Unknown", "Bilinmeyen") : msg0.sender_name;
         float nw0 = std::min(195.0f, std::max(54.0f, c.measure_text_width(sname0, 12.5f, FontWeight::Bold, false) + 4.0f));
@@ -1204,36 +1429,34 @@ void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
 
         if (!s.mail.error.empty()) {
             draw_text_vcenter(c, s.mail.error, Rect{r_feat.x + 14.0f, r_feat.y + r_feat.h - 24.0f, r_feat.w - 28.0f, 16.0f},
-                              9.5f, FontWeight::Regular, false, red);
+                              9.5f, FontWeight::Regular, false, tp.mid);
         } else {
             draw_text_vcenter(c, tr_text(lang, "Click to open in Gmail", "Gmail'de açmak için tıklayın"),
                               Rect{r_feat.x + 14.0f, r_feat.y + r_feat.h - 24.0f, r_feat.w - 48.0f, 16.0f},
-                              9.8f, FontWeight::Medium, false, hov0 ? blue : dim);
+                              9.8f, FontWeight::Medium, false, hov0 ? white : dim);
         }
         if (msg0.starred) {
             draw_text_vcenter(c, "★", Rect{r_feat.x + r_feat.w - 30.0f, r_feat.y + r_feat.h - 24.0f, 16.0f, 16.0f},
-                              11.0f, FontWeight::Bold, false, amber, TextAlign::Right);
+                              11.0f, FontWeight::Bold, false, tp.hi, TextAlign::Right);
         }
         add_hit(out_hits, r_feat, HitAction::OpenMailMessage, 0);
 
-        // Right Stack
         float rx = content.x + feat_w + 10.0f;
         float rw = content.w - feat_w - 10.0f;
         Rect vp{rx, top_y, rw, stack_h};
         size_t list_count = (s.mail.recent.size() > 1) ? std::min<size_t>(9, s.mail.recent.size() - 1) : 0;
         if (list_count == 0) {
-            c.fill_rounded_rect(vp, 12, 12, 12, 12, tp.card);
-            c.stroke_rounded_rect(vp, 12, 12, 12, 12, tp.border, 1.0f);
+            draw_glass_card(c, vp, 13.0f, false, false);
             draw_text_vcenter(c, tr_text(lang, "No older messages", "Başka mesaj yok"),
                               vp.inset(12.0f, 0.0f), 11.0f, FontWeight::Regular, false, dim, TextAlign::Center);
         } else {
-            const float row_h = 36.0f;
-            const float gap = 4.0f;
+            const float row_h = 38.0f;
+            const float gap = 5.0f;
             const float stride = row_h + gap;
             float total_h = static_cast<float>(list_count) * row_h + static_cast<float>(list_count - 1) * gap;
             float max_sc = std::max(0.0f, total_h - vp.h);
             if (out_metrics) out_metrics->mail_max_scroll = max_sc;
-            float eff_scroll = std::max(0.0f, std::min(s.mail.scroll_y, max_sc));
+            float eff_scroll = std::max(0.0f, std::min(s.mail.visual_scroll_y, max_sc));
             bool show_sb = (max_sc > 1.0f);
             float card_w = show_sb ? (vp.w - 8.0f) : vp.w;
 
@@ -1246,20 +1469,18 @@ void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
 
                 const MailMessage& msg = s.mail.recent[i];
                 bool hov = (s.hovered_action == HitAction::OpenMailMessage && s.hovered_param == static_cast<int>(i));
-                c.fill_rounded_rect(rr, 9, 9, 9, 9, hov ? tp.card_hover : tp.card);
-                c.stroke_rounded_rect(rr, 9, 9, 9, 9,
-                                      hov ? blue.with_alpha(0.45f) : tp.border, 1.0f);
-                c.fill_circle({rr.x + 10.5f, rr.y + 10.5f}, 2.3f,
-                              msg.unread ? blue : tp.border_strong);
+                draw_glass_card(c, rr, 10.0f, hov, hov);
+                c.fill_circle({rr.x + 11.0f, rr.y + 11.0f}, 2.4f,
+                              msg.unread ? tp.hi : tp.border_strong);
 
                 std::string sn = msg.sender_name.empty() ? tr_text(lang, "Unknown", "Bilinmeyen") : msg.sender_name;
-                draw_text_vcenter(c, sn, Rect{rr.x + 18.0f, rr.y + 3.0f, rr.w - 76.0f, 15.0f},
+                draw_text_vcenter(c, sn, Rect{rr.x + 19.0f, rr.y + 3.5f, rr.w - 76.0f, 15.0f},
                                   10.5f, FontWeight::SemiBold, false, msg.unread ? white : muted);
                 draw_text_vcenter(c, format_mail_time(msg.timestamp_epoch, lang),
-                                  Rect{rr.x + rr.w - 56.0f, rr.y + 3.0f, 48.0f, 15.0f},
+                                  Rect{rr.x + rr.w - 56.0f, rr.y + 3.5f, 48.0f, 15.0f},
                                   9.5f, FontWeight::Regular, false, muted, TextAlign::Right);
                 std::string sbj = msg.subject.empty() ? tr_text(lang, "(No subject)", "(Konu yok)") : msg.subject;
-                draw_text_vcenter(c, sbj, Rect{rr.x + 18.0f, rr.y + 18.0f, rr.w - 28.0f, 14.0f},
+                draw_text_vcenter(c, sbj, Rect{rr.x + 19.0f, rr.y + 19.5f, rr.w - 28.0f, 14.0f},
                                   9.8f, FontWeight::Regular, false, muted);
 
                 float hy0 = std::max(rr.y, vp.y);
@@ -1313,16 +1534,11 @@ void draw_tab_mail(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
 
 void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits) {
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
     Color dim = tp.dim;
-    Color cyan = tp.c_cyan;
-    Color amber = tp.c_amber;
     Color border = tp.border;
-
-    draw_text_vcenter(c, tr_text(lang, "Weather", "Hava Durumu"),
-                      Rect{content.x, content.y, 106.0f, 22.0f}, 13.0f, FontWeight::SemiBold, false, white);
 
     std::string city_lbl = s.weather.city.empty() ? s.settings.weather_city : s.weather.city;
     if (!s.weather.country.empty() && s.weather.loaded) {
@@ -1330,7 +1546,7 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     }
     city_lbl += " ✎";
     float city_w = std::min(260.0f, std::max(106.0f, c.measure_text_width(city_lbl, 10.5f, FontWeight::Medium, false) + 24.0f));
-    Rect r_city{content.x + 110.0f, content.y - 1.0f, city_w, 22.0f};
+    Rect r_city{content.x, content.y - 1.0f, city_w, 22.0f};
     draw_pill_btn(c, r_city, city_lbl, tp.pill_bg, border, white, 10.5f, FontWeight::Medium);
     add_hit(out_hits, r_city, HitAction::OpenWeatherSettings);
 
@@ -1342,16 +1558,15 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
 
     Rect body{content.x, content.y + 28.0f, content.w, content.h - 28.0f};
     if (!s.is_online) {
-        draw_offline_panel(c, body, lang, s.settings.surface_theme);
+        draw_offline_panel(c, body, lang);
         return;
     }
 
     if (s.weather.not_found) {
-        c.fill_rounded_rect(body, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(body, 14, 14, 14, 14, border, 1.0f);
+        draw_glass_card(c, body, 15.0f, false, false);
         draw_text_vcenter(c, tr_text(lang, "City not found", "Şehir bulunamadı"),
                           Rect{body.x + 24.0f, body.y + body.h * 0.5f - 26.0f, body.w - 48.0f, 22.0f},
-                          14.0f, FontWeight::SemiBold, false, amber, TextAlign::Center);
+                          14.0f, FontWeight::SemiBold, false, tp.mid, TextAlign::Center);
         Rect r_chg{body.x + body.w * 0.5f - 76.0f, body.y + body.h * 0.5f + 6.0f, 152.0f, 28.0f};
         draw_pill_btn(c, r_chg, tr_text(lang, "Change City", "Şehir Değiştir"),
                       tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 11.0f);
@@ -1360,9 +1575,8 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     }
 
     if (s.weather.loading && !s.weather.loaded) {
-        c.fill_rounded_rect(body, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(body, 14, 14, 14, 14, border, 1.0f);
-        draw_bouncing_dots(c, {body.x + body.w * 0.5f, body.y + body.h * 0.42f}, 3.2f, 8.0f, s.elapsed_anim_sec, cyan);
+        draw_glass_card(c, body, 15.0f, false, false);
+        draw_bouncing_dots(c, {body.x + body.w * 0.5f, body.y + body.h * 0.42f}, 3.2f, 8.0f, s.elapsed_anim_sec, tp.hi);
         draw_text_vcenter(c, tr_text(lang, "Fetching 5-day forecast...", "5 günlük hava durumu alınıyor..."),
                           Rect{body.x + 24.0f, body.y + body.h * 0.56f, body.w - 48.0f, 22.0f},
                           12.0f, FontWeight::Medium, false, muted, TextAlign::Center);
@@ -1370,8 +1584,7 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     }
 
     if (!s.weather.loaded) {
-        c.fill_rounded_rect(body, 14, 14, 14, 14, tp.card);
-        c.stroke_rounded_rect(body, 14, 14, 14, 14, border, 1.0f);
+        draw_glass_card(c, body, 15.0f, false, false);
         std::string msg = !s.weather.error.empty()
                               ? s.weather.error
                               : tr_text(lang, "Enable Weather in General settings", "Genel ayarlar'dan Hava Durumu'nu açın");
@@ -1385,18 +1598,14 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     }
 
     int wc = s.weather.weather_code;
-    Color tint = (wc == 0) ? amber : ((wc >= 51 && wc <= 82) ? cyan : tp.c_purple);
-    Rect hero{body.x, body.y, 232.0f, body.h};
-    c.fill_rounded_rect_linear_gradient(
-        hero, 15, 15, 15, 15, {hero.x, hero.y}, {hero.x + hero.w, hero.y + hero.h},
-        Color::lerp(tp.card, tint, tp.is_light ? 0.14f : 0.22f), tp.card);
-    c.stroke_rounded_rect(hero, 15, 15, 15, 15, tint.with_alpha(0.32f), 1.0f);
+    Rect hero{body.x, body.y, 240.0f, body.h};
+    draw_glass_card(c, hero, 15.0f, false, true);
 
-    draw_weather_icon(c, wc, {hero.x + 48.0f, hero.y + 44.0f}, 54.0f, tp.is_light);
+    draw_weather_icon(c, wc, {hero.x + 48.0f, hero.y + 46.0f}, 54.0f);
     draw_text_vcenter(c, std::to_string(s.weather.current_temp) + "°",
-                      Rect{hero.x + 88.0f, hero.y + 18.0f, hero.w - 100.0f, 46.0f}, 40.0f, FontWeight::Bold, false, white);
+                      Rect{hero.x + 90.0f, hero.y + 20.0f, hero.w - 102.0f, 48.0f}, 42.0f, FontWeight::Bold, false, white);
     draw_text_vcenter(c, weather_desc(wc, lang),
-                      Rect{hero.x + 16.0f, hero.y + 84.0f, hero.w - 32.0f, 18.0f}, 12.5f, FontWeight::SemiBold, false, Color::lerp(white, tint, 0.35f));
+                      Rect{hero.x + 16.0f, hero.y + 84.0f, hero.w - 32.0f, 18.0f}, 12.5f, FontWeight::SemiBold, false, tp.mid);
 
     float sw = (hero.w - 32.0f) / 3.0f;
     struct WStat { const char* k_en; const char* k_tr; std::string v; };
@@ -1407,7 +1616,8 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     };
     for (int i = 0; i < 3; ++i) {
         Rect sb{hero.x + 10.0f + static_cast<float>(i) * (sw + 6.0f), hero.y + hero.h - 48.0f, sw, 38.0f};
-        c.fill_rounded_rect(sb, 9, 9, 9, 9, tp.card_alt);
+        c.fill_rounded_rect(sb, 9, 9, 9, 9, tp.input_bg);
+        c.stroke_rounded_rect(sb, 9, 9, 9, 9, tp.border, 0.8f);
         draw_text_vcenter(c, tr_text(lang, stats[i].k_en, stats[i].k_tr),
                           Rect{sb.x + 2.0f, sb.y + 3.0f, sb.w - 4.0f, 14.0f}, 9.0f, FontWeight::Regular, false, muted, TextAlign::Center);
         draw_text_vcenter(c, stats[i].v,
@@ -1432,32 +1642,31 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     for (int i = 0; i < n_days; ++i) {
         const auto& day = s.weather.daily[i];
         Rect dc{fx + static_cast<float>(i) * (dw + dgap), body.y, dw, body.h};
-        c.fill_rounded_rect(dc, 13, 13, 13, 13, i == 0 ? tp.card_hover : tp.card);
-        c.stroke_rounded_rect(dc, 13, 13, 13, 13, i == 0 ? tint.with_alpha(0.45f) : border, 1.0f);
+        draw_glass_card(c, dc, 14.0f, i == 0, i == 0);
 
         draw_text_vcenter(c, tr_text(lang, day.day_label_en.c_str(), day.day_label_tr.c_str()),
                           Rect{dc.x + 4.0f, dc.y + 10.0f, dc.w - 8.0f, 16.0f},
-                          11.0f, FontWeight::SemiBold, false, i == 0 ? tint : white, TextAlign::Center);
+                          11.0f, FontWeight::SemiBold, false, i == 0 ? tp.hi : white, TextAlign::Center);
         if (day.precip_prob > 0) {
             draw_text_vcenter(c, std::to_string(day.precip_prob) + "%",
                               Rect{dc.x + 4.0f, dc.y + 27.0f, dc.w - 8.0f, 13.0f},
-                              9.5f, FontWeight::Medium, false, cyan, TextAlign::Center);
+                              9.5f, FontWeight::Medium, false, muted, TextAlign::Center);
         }
-        draw_weather_icon(c, day.weather_code, {dc.x + dc.w * 0.5f, dc.y + dc.h * 0.44f}, 28.0f, tp.is_light);
+        draw_weather_icon(c, day.weather_code, {dc.x + dc.w * 0.5f, dc.y + dc.h * 0.44f}, 28.0f);
 
         draw_text_vcenter(c, std::to_string(day.temp_max) + "°",
                           Rect{dc.x + 4.0f, dc.y + dc.h - 52.0f, dc.w - 8.0f, 16.0f},
                           12.5f, FontWeight::Bold, false, white, TextAlign::Center);
 
         Rect rtrack{dc.x + 12.0f, dc.y + dc.h - 32.0f, dc.w - 24.0f, 5.0f};
-        c.fill_rounded_rect(rtrack, 2.5f, 2.5f, 2.5f, 2.5f, tp.border);
+        c.fill_rounded_rect(rtrack, 2.5f, 2.5f, 2.5f, 2.5f, tp.input_bg);
         float f0 = std::max(0.0f, std::min(1.0f, static_cast<float>(day.temp_min - gmin) / static_cast<float>(gspan)));
         float f1 = std::max(f0 + 0.14f, std::min(1.0f, static_cast<float>(day.temp_max - gmin) / static_cast<float>(gspan)));
         float bx = rtrack.x + f0 * rtrack.w;
         float bw = std::max(8.0f, (f1 - f0) * rtrack.w);
         c.fill_rounded_rect_linear_gradient(
             Rect{bx, rtrack.y, std::min(bw, rtrack.x + rtrack.w - bx), rtrack.h}, 2.5f, 2.5f, 2.5f, 2.5f,
-            {rtrack.x, rtrack.y}, {rtrack.x + rtrack.w, rtrack.y}, cyan, amber);
+            {rtrack.x, rtrack.y}, {rtrack.x + rtrack.w, rtrack.y}, tp.soft, tp.hi);
 
         draw_text_vcenter(c, std::to_string(day.temp_min) + "°",
                           Rect{dc.x + 4.0f, dc.y + dc.h - 22.0f, dc.w - 8.0f, 14.0f},
@@ -1465,386 +1674,645 @@ void draw_tab_weather(Canvas& c, const AppState& s, Rect content, std::vector<Hi
     }
 }
 
+static void draw_settings_nav_icon(Canvas& c, int tab_idx, Point center, float sz, Color col) {
+    float r = sz * 0.42f;
+    switch (tab_idx) {
+        case 0: { // General: minimal two-slider lines
+            c.draw_line({center.x - r, center.y - r * 0.45f}, {center.x + r, center.y - r * 0.45f}, col, 1.3f);
+            c.fill_circle({center.x - r * 0.35f, center.y - r * 0.45f}, 1.9f, col);
+            c.draw_line({center.x - r, center.y + r * 0.45f}, {center.x + r, center.y + r * 0.45f}, col, 1.3f);
+            c.fill_circle({center.x + r * 0.35f, center.y + r * 0.45f}, 1.9f, col);
+            break;
+        }
+        case 1: { // Layout: 2x2 grid
+            float b = r * 0.72f;
+            c.stroke_rounded_rect(Rect{center.x - r, center.y - r, b, b}, 1.5f, 1.5f, 1.5f, 1.5f, col, 1.2f);
+            c.stroke_rounded_rect(Rect{center.x + r - b, center.y - r, b, b}, 1.5f, 1.5f, 1.5f, 1.5f, col, 1.2f);
+            c.stroke_rounded_rect(Rect{center.x - r, center.y + r - b, b, b}, 1.5f, 1.5f, 1.5f, 1.5f, col, 1.2f);
+            c.stroke_rounded_rect(Rect{center.x + r - b, center.y + r - b, b, b}, 1.5f, 1.5f, 1.5f, 1.5f, col, 1.2f);
+            break;
+        }
+        case 2: { // Size: expand frame
+            c.stroke_rounded_rect(Rect{center.x - r, center.y - r * 0.72f, r * 2.0f, r * 1.44f}, 2.2f, 2.2f, 2.2f, 2.2f, col, 1.25f);
+            c.draw_line({center.x - r * 0.45f, center.y}, {center.x + r * 0.45f, center.y}, col, 1.2f);
+            break;
+        }
+        case 3: { // Apps: 4 dots grid
+            float d = r * 0.55f;
+            c.fill_circle({center.x - d, center.y - d}, 1.65f, col);
+            c.fill_circle({center.x + d, center.y - d}, 1.65f, col);
+            c.fill_circle({center.x - d, center.y + d}, 1.65f, col);
+            c.fill_circle({center.x + d, center.y + d}, 1.65f, col);
+            break;
+        }
+        case 4: { // Piko AI: clean 4-point star
+            c.draw_line({center.x, center.y - r * 1.05f}, {center.x, center.y + r * 1.05f}, col, 1.3f);
+            c.draw_line({center.x - r * 1.05f, center.y}, {center.x + r * 1.05f, center.y}, col, 1.3f);
+            c.fill_circle(center, 2.0f, col);
+            break;
+        }
+        case 5: { // Gmail: clean envelope
+            Rect er{center.x - r, center.y - r * 0.68f, r * 2.0f, r * 1.36f};
+            c.stroke_rounded_rect(er, 1.8f, 1.8f, 1.8f, 1.8f, col, 1.25f);
+            c.draw_line({er.x + 1.0f, er.y + 1.5f}, {center.x, center.y + 0.5f}, col, 1.15f);
+            c.draw_line({er.x + er.w - 1.0f, er.y + 1.5f}, {center.x, center.y + 0.5f}, col, 1.15f);
+            break;
+        }
+        case 6: { // Shortcuts: minimal keycap
+            c.stroke_rounded_rect(Rect{center.x - r, center.y - r * 0.72f, r * 2.0f, r * 1.44f}, 2.4f, 2.4f, 2.4f, 2.4f, col, 1.25f);
+            c.fill_circle(center, 1.5f, col);
+            break;
+        }
+        default: { // Hardware (7): crisp microchip/CPU die + pins
+            float b = r * 0.64f;
+            c.stroke_rounded_rect(Rect{center.x - b, center.y - b, b * 2.0f, b * 2.0f}, 1.8f, 1.8f, 1.8f, 1.8f, col, 1.25f);
+            c.fill_rounded_rect(Rect{center.x - b * 0.38f, center.y - b * 0.38f, b * 0.76f, b * 0.76f}, 0.8f, 0.8f, 0.8f, 0.8f, col);
+            float pin = r * 0.42f;
+            for (float sgn : {-0.38f, 0.38f}) {
+                c.draw_line({center.x + b * sgn, center.y - b}, {center.x + b * sgn, center.y - b - pin}, col, 1.1f);
+                c.draw_line({center.x + b * sgn, center.y + b}, {center.x + b * sgn, center.y + b + pin}, col, 1.1f);
+                c.draw_line({center.x - b, center.y + b * sgn}, {center.x - b - pin, center.y + b * sgn}, col, 1.1f);
+                c.draw_line({center.x + b, center.y + b * sgn}, {center.x + b + pin, center.y + b * sgn}, col, 1.1f);
+            }
+            break;
+        }
+    }
+}
+
+static void draw_segmented_capsule(
+    Canvas& c,
+    const AppState& s,
+    Rect track,
+    const char* const* labels,
+    int count,
+    int active_idx,
+    HitAction action,
+    const int* params,
+    float font_sz,
+    std::vector<HitRegion>* out_hits) {
+    if (count <= 0) return;
+    ThemePalette tp = resolve_glass_palette();
+    float rad = std::min(12.0f, track.h * 0.5f);
+    c.fill_rounded_rect(track, rad, rad, rad, rad, tp.input_bg);
+    c.stroke_rounded_rect(track, rad, rad, rad, rad, tp.border, 1.0f);
+
+    float pad = 2.0f;
+    float gap = 2.0f;
+    float seg_w = (track.w - pad * 2.0f - gap * static_cast<float>(count - 1)) / static_cast<float>(count);
+    float seg_h = track.h - pad * 2.0f;
+    float seg_r = std::max(4.0f, rad - 2.0f);
+    for (int i = 0; i < count; ++i) {
+        int param = params ? params[i] : i;
+        bool on = (active_idx == i);
+        bool hov = (!on && s.hovered_action == action && s.hovered_param == param);
+        Rect sr{track.x + pad + static_cast<float>(i) * (seg_w + gap), track.y + pad, seg_w, seg_h};
+        if (on) {
+            c.fill_rounded_rect(sr, seg_r, seg_r, seg_r, seg_r, tp.pill_active_bg);
+        } else if (hov) {
+            c.fill_rounded_rect(sr, seg_r, seg_r, seg_r, seg_r, tp.card_hover);
+        }
+        draw_text_vcenter(c, labels[i], sr.inset(2.0f, 0.0f), font_sz,
+                          on ? FontWeight::SemiBold : FontWeight::Medium, false,
+                          on ? tp.pill_active_text : (hov ? tp.text : tp.muted), TextAlign::Center);
+        add_hit(out_hits, sr, action, param);
+    }
+}
+
 void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<HitRegion>* out_hits, DrawMetrics* out_metrics) {
     if (out_metrics) {
         out_metrics->home_looks_max_scroll = 0.0f;
-        out_metrics->accent_spectrum_rect = Rect{};
     }
     Language lang = s.settings.language;
-    ThemePalette tp = resolve_theme_palette(s.settings.surface_theme);
+    ThemePalette tp = resolve_glass_palette();
     Color white = tp.text;
     Color muted = tp.muted;
     Color dim = tp.dim;
-    Color green = tp.c_green;
-    Color red = tp.c_red;
     Color border = tp.border;
-    Color sel_fill = tp.c_blue.with_alpha(0.22f);
+    Color sel_fill = tp.text.with_alpha(0.20f);
 
-    const char* tab_en[7] = {"General", "Theme", "Size", "Apps", "Piko AI", "Gmail", "Shortcuts"};
-    const char* tab_tr[7] = {"Genel", "Tema", "Boyut", "Uygulamalar", "Piko AI", "Gmail", "Kısayollar"};
-    float pill_w[7];
-    float sum_w = 0.0f;
-    for (int i = 0; i < 7; ++i) {
-        const char* lbl = tr_text(lang, tab_en[i], tab_tr[i]);
-        pill_w[i] = std::max(72.0f, c.measure_text_width(lbl, 10.5f, FontWeight::SemiBold, false) + 28.0f);
-        sum_w += pill_w[i];
+    // Split-Pane Studio Layout: calm left sidebar rail + structured right inset cards
+    const float rail_w = 136.0f;
+    Rect rail{content.x, content.y, rail_w, content.h};
+    draw_glass_card(c, rail, 14.0f, false, false);
+
+    const char* tab_en[8] = {"General", "Layout", "Size", "Apps", "Piko AI", "Gmail", "Shortcuts", "Hardware"};
+    const char* tab_tr[8] = {"Genel", "Düzen", "Boyut", "Uygulamalar", "Piko AI", "Gmail", "Kısayollar", "Donanım"};
+    // Smooth 120fps sliding active sidebar highlight pill
+    {
+        float glide_idx = std::max(0.0f, std::min(7.0f, s.settings_pill_y_spring.value));
+        Rect active_pill{rail.x + 8.0f, rail.y + 8.0f + glide_idx * 33.5f, rail.w - 16.0f, 30.5f};
+        c.fill_rounded_rect(active_pill, 9.0f, 9.0f, 9.0f, 9.0f, tp.pill_active_bg);
     }
-    const float bar_gap = 6.0f;
-    float extra = (content.w - 6.0f * bar_gap) - sum_w;
-    float add_each = extra / 7.0f;
-    float sx = content.x;
-    for (int i = 0; i < 7; ++i) {
-        float w = std::max(60.0f, pill_w[i] + add_each);
+    for (int i = 0; i < 8; ++i) {
         bool active = (static_cast<int>(s.settings_tab) == i);
-        Rect rt{sx, content.y, w, 24.0f};
-        draw_pill_btn(c, rt, tr_text(lang, tab_en[i], tab_tr[i]),
-                      active ? tp.pill_active_bg : tp.pill_bg,
-                      active ? Color{0, 0, 0, 0} : border,
-                      active ? tp.pill_active_text : muted, 10.5f);
-        add_hit(out_hits, rt, HitAction::SettingsTabSelect, i);
-        sx += w + bar_gap;
+        bool hov = (!active && s.hovered_action == HitAction::SettingsTabSelect && s.hovered_param == i);
+        Rect item{rail.x + 8.0f, rail.y + 8.0f + static_cast<float>(i) * 33.5f, rail.w - 16.0f, 30.5f};
+        if (hov) {
+            c.fill_rounded_rect(item, 9.0f, 9.0f, 9.0f, 9.0f, tp.card_hover);
+        }
+        Color fg = active ? tp.pill_active_text : (hov ? white : muted);
+        draw_settings_nav_icon(c, i, {item.x + 15.0f, item.y + item.h * 0.5f}, 12.5f, fg);
+        draw_text_vcenter(c, tr_text(lang, tab_en[i], tab_tr[i]),
+                          Rect{item.x + 30.0f, item.y, item.w - 36.0f, item.h},
+                          10.6f, active ? FontWeight::SemiBold : FontWeight::Medium, false, fg);
+        add_hit(out_hits, item, HitAction::SettingsTabSelect, i);
     }
 
-    Rect body{content.x, content.y + 32.0f, content.w, content.h - 32.0f};
-    c.fill_rounded_rect(body, 14, 14, 14, 14, tp.card);
-    c.stroke_rounded_rect(body, 14, 14, 14, 14, border, 1.0f);
+    Rect detail{content.x + rail_w + 10.0f, content.y, content.w - rail_w - 10.0f, content.h};
 
     if (s.settings_tab == SettingsTab::General) {
+        const float left_w = 278.0f;
+        const float right_w = detail.w - left_w - 10.0f;
+        const float right_x = detail.x + left_w + 10.0f;
+
+        draw_text_vcenter(c, tr_text(lang, "Behavior", "Davranış"),
+                          Rect{detail.x + 4.0f, detail.y, left_w - 8.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_beh{detail.x, detail.y + 18.0f, left_w, 168.0f};
+        draw_glass_card(c, card_beh, 13.0f, false, false);
+
         struct Row { const char* en; const char* tr; bool val; int param; };
         Row rows[5] = {
-            {"Sounds", "Sesler", s.settings.sound_enabled, 0},
+            {"Quiet", "Sessiz Mod", s.settings.quiet_mode, 1},
             {"Hover Expand", "Üzerine Gelince Aç", s.settings.hover_to_expand, 2},
             {"Hide in games", "Oyunlarda gizle", s.settings.hide_in_games, 3},
             {"Weather", "Hava Durumu", s.settings.weather_enabled, 5},
             {"Launch at Login", "Açılışta Başlat", s.settings.launch_at_login, 6},
         };
+        const float row_h = card_beh.h / 5.0f;
         for (int i = 0; i < 5; ++i) {
-            float cx = (i < 3) ? (body.x + 18.0f) : (body.x + 224.0f);
-            float ry = body.y + 16.0f + static_cast<float>(i % 3) * 36.0f;
-            draw_text_vcenter(c, tr_text(lang, rows[i].en, rows[i].tr), Rect{cx, ry, 140.0f, 20.0f}, 11.2f, FontWeight::Medium, false, white);
-            Rect rt{cx + 144.0f, ry + 1.0f, 34.0f, 18.0f};
+            float ry = card_beh.y + static_cast<float>(i) * row_h;
+            if (i > 0) {
+                c.draw_line({card_beh.x + 12.0f, ry}, {card_beh.x + card_beh.w - 12.0f, ry}, border, 1.0f);
+            }
+            draw_text_vcenter(c, tr_text(lang, rows[i].en, rows[i].tr),
+                              Rect{card_beh.x + 12.0f, ry, card_beh.w - 58.0f, row_h},
+                              10.6f, FontWeight::Medium, false, white);
+            Rect rt{card_beh.x + card_beh.w - 44.0f, ry + (row_h - 17.0f) * 0.5f, 32.0f, 17.0f};
             draw_ios_toggle(c, rt, rows[i].val, tp.toggle_off);
             add_hit(out_hits, rt, HitAction::ToggleSettingBool, rows[i].param);
         }
 
-        float rx = body.x + body.w - 252.0f;
-        draw_text_vcenter(c, tr_text(lang, "Top Position", "Üst Konum"), Rect{rx, body.y + 12.0f, 180.0f, 14.0f}, 11.0f, FontWeight::Medium, false, muted);
-        struct PosOpt { const char* label; int row; float w; };
-        static constexpr PosOpt kPosOpts[5] = {
-            {"0px", 0, 54.0f},
-            {"2px (macOS)", 0, 120.0f},
-            {"6px", 0, 54.0f},
-            {"12px", 1, 68.0f},
-            {"32px (macOS Notch)", 1, 164.0f},
-        };
-        float row_x[2] = {rx, rx};
-        for (int i = 0; i < 5; ++i) {
-            const auto& opt = kPosOpts[i];
-            float py = body.y + (opt.row == 0 ? 29.0f : 55.0f);
-            Rect rp{row_x[opt.row], py, opt.w, 22.0f};
-            bool on = (s.settings.top_offset_mode == i);
-            draw_pill_btn(c, rp, opt.label, on ? tp.pill_active_bg : tp.pill_bg, on ? Color{0, 0, 0, 0} : border,
-                          on ? tp.pill_active_text : white, 9.8f);
-            add_hit(out_hits, rp, HitAction::SelectTopOffset, i);
-            row_x[opt.row] += opt.w + 4.0f;
-        }
+        draw_text_vcenter(c, tr_text(lang, "Position & Weather", "Konum ve Hava"),
+                          Rect{right_x + 4.0f, detail.y, right_w - 8.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_pw{right_x, detail.y + 18.0f, right_w, 168.0f};
+        draw_glass_card(c, card_pw, 13.0f, false, false);
 
-        draw_text_vcenter(c, tr_text(lang, "City:", "Şehir:"), Rect{rx, body.y + 83.0f, 64.0f, 15.0f}, 10.5f, FontWeight::Medium, false, muted);
-        draw_text_vcenter(c, tr_text(lang, "Auto-syncs", "Otomatik"), Rect{rx + 120.0f, body.y + 83.0f, 116.0f, 15.0f},
-                          9.8f, FontWeight::Regular, false, dim, TextAlign::Right);
-        Rect r_city{rx, body.y + 100.0f, 236.0f, 23.0f};
-        c.fill_rounded_rect(r_city, 7, 7, 7, 7, (s.focused_text_field == 3 && s.text_select_all) ? sel_fill : tp.input_bg);
-        c.stroke_rounded_rect(r_city, 7, 7, 7, 7, s.focused_text_field == 3 ? tp.border_strong : border, 1.0f);
-        draw_text_vcenter(c, s.settings.weather_city + (s.focused_text_field == 3 ? "|" : ""), r_city.inset(8.0f, 0.0f), 11.0f, FontWeight::Regular, false, white);
+        // Smooth 0..32px Top Position Slider (matches reference Image 1)
+        int top_px = std::max(0, std::min(32, s.settings.top_offset_px));
+        float slider_px = (s.dragging_top_offset_slider || std::fabs(s.top_offset_spring.velocity) > 0.05f)
+                              ? std::max(0.0f, std::min(32.0f, s.top_offset_spring.value))
+                              : static_cast<float>(top_px);
+        float pfrac = slider_px / 32.0f;
+
+        draw_text_vcenter(c, tr_text(lang, "Top Position", "Üst Konum"),
+                          Rect{card_pw.x + 14.0f, card_pw.y + 12.0f, 130.0f, 18.0f},
+                          10.8f, FontWeight::Medium, false, white);
+        Rect r_pxb{card_pw.x + card_pw.w - 62.0f, card_pw.y + 11.0f, 48.0f, 20.0f};
+        c.fill_rounded_rect(r_pxb, 10.0f, 10.0f, 10.0f, 10.0f, tp.pill_bg);
+        c.stroke_rounded_rect(r_pxb, 10.0f, 10.0f, 10.0f, 10.0f, border, 0.9f);
+        draw_text_vcenter(c, std::to_string(top_px) + "px", r_pxb,
+                          9.8f, FontWeight::SemiBold, true, white, TextAlign::Center);
+
+        Rect pos_tr{card_pw.x + 18.0f, card_pw.y + 46.0f, card_pw.w - 36.0f, 4.5f};
+        c.fill_rounded_rect(pos_tr, 2.25f, 2.25f, 2.25f, 2.25f, tp.slider_track);
+        c.stroke_rounded_rect(pos_tr, 2.25f, 2.25f, 2.25f, 2.25f, tp.border, 0.75f);
+        if (pfrac > 0.005f) {
+            c.fill_rounded_rect(Rect{pos_tr.x, pos_tr.y, std::max(4.5f, pos_tr.w * pfrac), pos_tr.h},
+                                2.25f, 2.25f, 2.25f, 2.25f, tp.slider_fill);
+        }
+        float pkx = pos_tr.x + pos_tr.w * pfrac;
+        float pky = pos_tr.y + pos_tr.h * 0.5f;
+        bool phot = s.dragging_top_offset_slider || (s.hovered_action == HitAction::TopOffsetSliderTrack);
+        if (phot) {
+            c.fill_circle({pkx, pky}, s.dragging_top_offset_slider ? 10.5f : 8.5f, tp.text.with_alpha(0.16f));
+        }
+        float pr = s.dragging_top_offset_slider ? 7.2f : (phot ? 6.6f : 6.0f);
+        c.fill_circle({pkx, pky}, pr, tp.slider_thumb);
+        c.stroke_circle({pkx, pky}, pr, tp.is_light ? Color::rgba(255, 255, 255, 0.40f) : Color::rgba(0, 0, 0, 0.24f), 0.8f);
+        add_hit(out_hits, Rect{pos_tr.x - 8.0f, pos_tr.y - 11.0f, pos_tr.w + 16.0f, 26.0f},
+                HitAction::TopOffsetSliderTrack, 0);
+
+        draw_text_vcenter(c, "0", Rect{pos_tr.x - 2.0f, pos_tr.y + 11.0f, 24.0f, 13.0f}, 9.0f, FontWeight::Regular, true, dim);
+        draw_text_vcenter(c, "16", Rect{pos_tr.x + pos_tr.w * 0.5f - 12.0f, pos_tr.y + 11.0f, 24.0f, 13.0f}, 9.0f, FontWeight::Regular, true, dim, TextAlign::Center);
+        draw_text_vcenter(c, "32", Rect{pos_tr.x + pos_tr.w - 22.0f, pos_tr.y + 11.0f, 24.0f, 13.0f}, 9.0f, FontWeight::Regular, true, dim, TextAlign::Right);
+
+        c.draw_line({card_pw.x + 14.0f, card_pw.y + 84.0f}, {card_pw.x + card_pw.w - 14.0f, card_pw.y + 84.0f}, border, 1.0f);
+
+        draw_text_vcenter(c, tr_text(lang, "City:", "Şehir:"),
+                          Rect{card_pw.x + 14.0f, card_pw.y + 94.0f, 100.0f, 16.0f},
+                          10.5f, FontWeight::Medium, false, white);
+        draw_text_vcenter(c, tr_text(lang, "Auto-syncs", "Otomatik"),
+                          Rect{card_pw.x + card_pw.w - 112.0f, card_pw.y + 94.0f, 98.0f, 16.0f},
+                          9.5f, FontWeight::Regular, false, dim, TextAlign::Right);
+
+        Rect r_city{card_pw.x + 14.0f, card_pw.y + 118.0f, card_pw.w - 28.0f, 28.0f};
+        c.fill_rounded_rect(r_city, 8.0f, 8.0f, 8.0f, 8.0f,
+                            (s.focused_text_field == 3 && s.text_select_all) ? sel_fill : tp.input_bg);
+        c.stroke_rounded_rect(r_city, 8.0f, 8.0f, 8.0f, 8.0f,
+                              s.focused_text_field == 3 ? tp.border_strong : border, 1.0f);
+        draw_text_vcenter(c, s.settings.weather_city + (s.focused_text_field == 3 ? "|" : ""),
+                          r_city.inset(10.0f, 0.0f), 11.0f, FontWeight::Regular, false, white);
         add_hit(out_hits, r_city, HitAction::EditWeatherCity);
 
-        draw_text_vcenter(c, tr_text(lang, "Language", "Dil"), Rect{body.x + 18.0f, body.y + 132.0f, 150.0f, 16.0f}, 10.8f, FontWeight::Medium, false, muted);
+        // Compact Collapsible Language Selector Row
+        Rect card_lang{detail.x, detail.y + 196.0f, detail.w, 46.0f};
+        draw_glass_card(c, card_lang, 13.0f, false, s.lang_dropdown_open);
 
-        static constexpr int kLangRows[3] = {5, 4, 4};
-        static const Language kLangOrder[13] = {
-            Language::EN, Language::TR, Language::FR, Language::IT, Language::DE,
-            Language::ES, Language::PT_BR, Language::PL, Language::RU,
-            Language::JA, Language::KO, Language::ZH_CN, Language::ZH_TW
-        };
-        static constexpr const char* kLangPill[13] = {
-            "EN · English", "TR · Türkçe", "FR · Français", "IT · Italiano", "DE · Deutsch",
-            "ES · Español (España)", "PT · Português (Brasil)", "PL · Polski", "RU · Русский",
-            "JA · 日本語", "KO · 한국어", "简 · 简体中文", "繁 · 繁體中文"
-        };
-        float gx = body.x + 18.0f;
-        float gw = body.w - 36.0f;
-        float gy = body.y + 152.0f;
-        float pill_h = 26.0f;
-        float row_gap = 6.0f;
-        int lidx = 0;
-        for (int r = 0; r < 3; ++r) {
-            int cols = kLangRows[r];
-            float col_gap = 6.0f;
-            float pw = (gw - static_cast<float>(cols - 1) * col_gap) / static_cast<float>(cols);
-            float ry = gy + static_cast<float>(r) * (pill_h + row_gap);
-            for (int k = 0; k < cols; ++k) {
-                Language lg = kLangOrder[lidx];
-                int lid = static_cast<int>(lg);
-                bool on = (lang == lg);
-                bool hov = (!on && s.hovered_action == HitAction::SelectLanguage && s.hovered_param == lid);
-                Rect rp{gx + static_cast<float>(k) * (pw + col_gap), ry, pw, pill_h};
-                c.fill_rounded_rect(rp, 10.0f, 10.0f, 10.0f, 10.0f,
-                                    on ? tp.pill_active_bg : (hov ? tp.card_hover : tp.pill_bg));
-                c.stroke_rounded_rect(rp, 10.0f, 10.0f, 10.0f, 10.0f,
-                                      on ? tp.pill_active_bg : border, 1.0f);
-                Color tc = on ? tp.pill_active_text : white;
-                if (lg == Language::TR) {
-                    float fw = 15.0f;
-                    float fh = 10.0f;
-                    float gap = 6.0f;
-                    float tw = c.measure_text_width(kLangPill[lidx], 9.6f, FontWeight::Medium, false);
-                    float fx = std::max(rp.x + 6.0f, rp.x + (rp.w - (fw + gap + tw)) * 0.5f);
-                    draw_turkish_flag(c, Rect{fx, rp.y + (rp.h - fh) * 0.5f, fw, fh});
-                    draw_text_vcenter(c, kLangPill[lidx],
-                                      Rect{fx + fw + gap, rp.y, std::max(10.0f, rp.x + rp.w - (fx + fw + gap) - 4.0f), rp.h},
-                                      9.6f, FontWeight::Medium, false, tc, TextAlign::Left);
-                } else {
-                    draw_text_vcenter(c, kLangPill[lidx], rp.inset(4.0f, 0.0f),
-                                      9.6f, FontWeight::Medium, false, tc, TextAlign::Center);
+        draw_text_vcenter(c, tr_text(lang, "Language", "Dil"),
+                          Rect{card_lang.x + 14.0f, card_lang.y, 180.0f, card_lang.h},
+                          11.0f, FontWeight::Medium, false, white);
+
+        std::string cur_lang_lbl = std::string(language_short_code(lang)) + " · " + language_native_name(lang);
+        float lbtn_w = std::max(176.0f, std::min(248.0f, c.measure_text_width(cur_lang_lbl, 10.6f, FontWeight::SemiBold, false) + 56.0f));
+        Rect r_ldrop{card_lang.x + card_lang.w - lbtn_w - 12.0f, card_lang.y + 9.0f, lbtn_w, 28.0f};
+        bool lhov = (s.hovered_action == HitAction::ToggleLangDropdown);
+        c.fill_rounded_rect(r_ldrop, 9.0f, 9.0f, 9.0f, 9.0f,
+                            s.lang_dropdown_open ? tp.pill_active_bg : (lhov ? tp.card_hover : tp.input_bg));
+        c.stroke_rounded_rect(r_ldrop, 9.0f, 9.0f, 9.0f, 9.0f,
+                              s.lang_dropdown_open ? tp.pill_active_bg : border, 1.0f);
+        Color lfg = s.lang_dropdown_open ? tp.pill_active_text : white;
+        if (lang == Language::TR) {
+            draw_turkish_flag(c, Rect{r_ldrop.x + 11.0f, r_ldrop.y + 9.0f, 14.0f, 9.5f});
+            draw_text_vcenter(c, cur_lang_lbl, Rect{r_ldrop.x + 30.0f, r_ldrop.y, r_ldrop.w - 50.0f, r_ldrop.h},
+                              10.4f, FontWeight::SemiBold, false, lfg);
+        } else {
+            draw_text_vcenter(c, cur_lang_lbl, Rect{r_ldrop.x + 12.0f, r_ldrop.y, r_ldrop.w - 34.0f, r_ldrop.h},
+                              10.4f, FontWeight::SemiBold, false, lfg);
+        }
+        draw_text_vcenter(c, s.lang_dropdown_open ? "▴" : "▾",
+                          Rect{r_ldrop.x + r_ldrop.w - 22.0f, r_ldrop.y, 16.0f, r_ldrop.h},
+                          10.5f, FontWeight::Bold, false, lfg, TextAlign::Center);
+        add_hit(out_hits, r_ldrop, HitAction::ToggleLangDropdown);
+
+        // Floating 13-language frosted glass popover when expanded
+        if (s.lang_dropdown_open) {
+            Rect pop{detail.x + 8.0f, detail.y + 38.0f, detail.w - 16.0f, 150.0f};
+            c.fill_rounded_rect(pop, 14.0f, 14.0f, 14.0f, 14.0f, tp.popover_bg);
+            c.stroke_rounded_rect(pop, 14.0f, 14.0f, 14.0f, 14.0f, tp.border_strong, 1.2f);
+            draw_text_vcenter(c, tr_text(lang, "Select Language", "Dil Seçin"),
+                              Rect{pop.x + 14.0f, pop.y + 8.0f, 200.0f, 16.0f},
+                              10.2f, FontWeight::SemiBold, false, muted);
+
+            static constexpr int kLangRows[3] = {5, 4, 4};
+            static const Language kLangOrder[13] = {
+                Language::EN, Language::TR, Language::FR, Language::IT, Language::DE,
+                Language::ES, Language::PT_BR, Language::PL, Language::RU,
+                Language::JA, Language::KO, Language::ZH_CN, Language::ZH_TW
+            };
+            static constexpr const char* kLangPill[13] = {
+                "EN · English", "TR · Türkçe", "FR · Français", "IT · Italiano", "DE · Deutsch",
+                "ES · Español", "PT · Português", "PL · Polski", "RU · Русский",
+                "JA · 日本語", "KO · 한국어", "简 · 简体中文", "繁 · 繁體中文"
+            };
+            float gx = pop.x + 12.0f;
+            float gw = pop.w - 24.0f;
+            float gy = pop.y + 28.0f;
+            float row_gap = 6.0f;
+            float pill_h = (pop.h - 38.0f - row_gap * 2.0f) / 3.0f;
+            int lidx = 0;
+            for (int r = 0; r < 3; ++r) {
+                int cols = kLangRows[r];
+                float col_gap = 6.0f;
+                float pw = (gw - static_cast<float>(cols - 1) * col_gap) / static_cast<float>(cols);
+                float ry = gy + static_cast<float>(r) * (pill_h + row_gap);
+                for (int k = 0; k < cols; ++k) {
+                    Language lg = kLangOrder[lidx];
+                    int lid = static_cast<int>(lg);
+                    bool on = (lang == lg);
+                    bool hov = (!on && s.hovered_action == HitAction::SelectLanguage && s.hovered_param == lid);
+                    Rect rp{gx + static_cast<float>(k) * (pw + col_gap), ry, pw, pill_h};
+                    c.fill_rounded_rect(rp, 8.5f, 8.5f, 8.5f, 8.5f,
+                                        on ? tp.pill_active_bg : (hov ? tp.card_hover : tp.pill_bg));
+                    c.stroke_rounded_rect(rp, 8.5f, 8.5f, 8.5f, 8.5f,
+                                          on ? tp.pill_active_bg : border, 1.0f);
+                    Color tc = on ? tp.pill_active_text : (hov ? white : muted);
+                    if (lg == Language::TR) {
+                        float fw = 14.0f, fh = 9.5f, gap = 5.0f;
+                        float tw = c.measure_text_width(kLangPill[lidx], 9.4f, FontWeight::Medium, false);
+                        float fx = std::max(rp.x + 6.0f, rp.x + (rp.w - (fw + gap + tw)) * 0.5f);
+                        draw_turkish_flag(c, Rect{fx, rp.y + (rp.h - fh) * 0.5f, fw, fh});
+                        draw_text_vcenter(c, kLangPill[lidx],
+                                          Rect{fx + fw + gap, rp.y, std::max(10.0f, rp.x + rp.w - (fx + fw + gap) - 4.0f), rp.h},
+                                          9.4f, on ? FontWeight::SemiBold : FontWeight::Medium, false, tc, TextAlign::Left);
+                    } else {
+                        draw_text_vcenter(c, kLangPill[lidx], rp.inset(4.0f, 0.0f),
+                                          9.4f, on ? FontWeight::SemiBold : FontWeight::Medium, false, tc, TextAlign::Center);
+                    }
+                    add_hit(out_hits, rp, HitAction::SelectLanguage, lid);
+                    ++lidx;
                 }
-                add_hit(out_hits, rp, HitAction::SelectLanguage, lid);
-                ++lidx;
             }
         }
-    } else if (s.settings_tab == SettingsTab::Theme) {
-        draw_home_look_picker(c, s, body.inset(12.0f, 10.0f), out_hits, out_metrics);
+    } else if (s.settings_tab == SettingsTab::Layout) {
+        Rect card_lay{detail.x, detail.y, detail.w, detail.h};
+        draw_glass_card(c, card_lay, 14.0f, false, false);
+        draw_home_look_picker(c, s, card_lay.inset(14.0f, 10.0f), out_hits, out_metrics);
     } else if (s.settings_tab == SettingsTab::Size) {
-        // Row 1: Compact horizontal / vertical size
-        draw_text_vcenter(c, tr_text(lang, "Compact:", "Küçük Hal:"), Rect{body.x + 16.0f, body.y + 12.0f, 74.0f, 24.0f},
-                          11.0f, FontWeight::SemiBold, false, white);
-        const char* comp_opts[3] = {"1x", "1.5x", "2x"};
-        draw_text_vcenter(c, tr_text(lang, "Width", "Yatay"), Rect{body.x + 94.0f, body.y + 12.0f, 44.0f, 24.0f},
-                          10.5f, FontWeight::Medium, false, muted);
-        for (int i = 0; i < 3; ++i) {
-            Rect r_cx{body.x + 140.0f + static_cast<float>(i) * 46.0f, body.y + 12.0f, 42.0f, 24.0f};
-            bool on = (s.settings.idle_scale_x_mode == i);
-            draw_pill_btn(c, r_cx, comp_opts[i], on ? tp.pill_active_bg : tp.pill_bg,
-                          on ? Color{0, 0, 0, 0} : border, on ? tp.pill_active_text : white, 10.0f);
-            add_hit(out_hits, r_cx, HitAction::SelectIdleScaleX, i);
-        }
-        draw_text_vcenter(c, tr_text(lang, "Height", "Dikey"), Rect{body.x + 296.0f, body.y + 12.0f, 44.0f, 24.0f},
-                          10.5f, FontWeight::Medium, false, muted);
-        for (int i = 0; i < 3; ++i) {
-            Rect r_cy{body.x + 342.0f + static_cast<float>(i) * 46.0f, body.y + 12.0f, 42.0f, 24.0f};
-            bool on = (s.settings.idle_scale_y_mode == i);
-            draw_pill_btn(c, r_cy, comp_opts[i], on ? tp.pill_active_bg : tp.pill_bg,
-                          on ? Color{0, 0, 0, 0} : border, on ? tp.pill_active_text : white, 10.0f);
-            add_hit(out_hits, r_cy, HitAction::SelectIdleScaleY, i);
-        }
+        // Collapsible dropdown chip style: show only currently selected scale until clicked
+        auto draw_size_chip = [&](Rect r, const char* lbl, int drop_id) {
+            bool open = (s.open_size_dropdown == drop_id);
+            bool hov = (!open && s.hovered_action == HitAction::ToggleSizeDropdown && s.hovered_param == drop_id);
+            c.fill_rounded_rect(r, 8.5f, 8.5f, 8.5f, 8.5f,
+                                open ? tp.pill_active_bg : (hov ? tp.card_hover : tp.input_bg));
+            c.stroke_rounded_rect(r, 8.5f, 8.5f, 8.5f, 8.5f,
+                                  open ? tp.pill_active_bg : border, 1.0f);
+            Color fg = open ? tp.pill_active_text : white;
+            draw_text_vcenter(c, std::string(lbl) + (open ? " ▴" : " ▾"), r.inset(6.0f, 0.0f),
+                              10.0f, FontWeight::SemiBold, true, fg, TextAlign::Center);
+            add_hit(out_hits, r, HitAction::ToggleSizeDropdown, drop_id);
+        };
 
-        c.draw_line({body.x + 16.0f, body.y + 44.0f}, {body.x + body.w - 16.0f, body.y + 44.0f}, border, 1.0f);
-        draw_text_vcenter(c, tr_text(lang, "Tab Sizes (each tab scales independently)", "Sekme Boyutları (her sekme bağımsız ölçeklenir)"),
-                          Rect{body.x + 16.0f, body.y + 49.0f, body.w - 32.0f, 18.0f},
-                          10.5f, FontWeight::Medium, false, muted);
+        draw_text_vcenter(c, tr_text(lang, "Compact Pill", "Küçük Hal"),
+                          Rect{detail.x + 4.0f, detail.y, 240.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_comp{detail.x, detail.y + 18.0f, detail.w, 46.0f};
+        draw_glass_card(c, card_comp, 13.0f, false, false);
 
-        const char* tab_sz[4] = {"0.75x", "1x", "1.25x", "1.50x"};
-        float col_w = (body.w - 44.0f) * 0.5f;
-        for (int ti = 0; ti < 12; ++ti) {
-            int col = ti / 6;
-            int row = ti % 6;
-            float rx = body.x + 14.0f + static_cast<float>(col) * (col_w + 16.0f);
-            float ry = body.y + 72.0f + static_cast<float>(row) * 30.0f;
+        const float half_w = card_comp.w * 0.5f;
+        const char* comp_w_opts[3] = {"1x", "1.5x", "2x"};
+        const char* comp_h_opts[3] = {"1x", "1.15x", "1.25x"};
+        int w_idx = std::max(0, std::min(2, s.settings.idle_scale_x_mode));
+        int h_idx = std::max(0, std::min(2, s.settings.idle_scale_y_mode));
+
+        draw_text_vcenter(c, tr_text(lang, "Width", "Yatay"),
+                          Rect{card_comp.x + 14.0f, card_comp.y, 110.0f, card_comp.h},
+                          11.0f, FontWeight::Medium, false, white);
+        Rect chip_w{card_comp.x + half_w - 94.0f, card_comp.y + 10.0f, 80.0f, 26.0f};
+        draw_size_chip(chip_w, comp_w_opts[w_idx], 100);
+
+        c.draw_line({card_comp.x + half_w, card_comp.y + 10.0f},
+                    {card_comp.x + half_w, card_comp.y + card_comp.h - 10.0f}, border, 1.0f);
+
+        draw_text_vcenter(c, tr_text(lang, "Height", "Dikey"),
+                          Rect{card_comp.x + half_w + 14.0f, card_comp.y, 110.0f, card_comp.h},
+                          11.0f, FontWeight::Medium, false, white);
+        Rect chip_h{card_comp.x + card_comp.w - 94.0f, card_comp.y + 10.0f, 80.0f, 26.0f};
+        draw_size_chip(chip_h, comp_h_opts[h_idx], 101);
+
+        draw_text_vcenter(c, tr_text(lang, "Tab Scales", "Sekme Ölçekleri"),
+                          Rect{detail.x + 4.0f, detail.y + 72.0f, 340.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_tabs{detail.x, detail.y + 90.0f, detail.w, detail.h - 90.0f};
+        draw_glass_card(c, card_tabs, 13.0f, false, false);
+
+        const char* tab_sz[4] = {"0.75x", "1x", "1.25x", "1.5x"};
+        const char* tab_sz_labels[5] = {"0.75x", "1x", "1.25x", "1.5x", "1.15x"};
+        static constexpr int kActiveTabs[11] = {0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11};
+        const float col_w = card_tabs.w * 0.5f;
+        const float row_h = card_tabs.h / 6.0f;
+        c.draw_line({card_tabs.x + col_w, card_tabs.y + 8.0f},
+                    {card_tabs.x + col_w, card_tabs.y + card_tabs.h - 8.0f}, border, 1.0f);
+
+        Rect anchor_chip{};
+        bool has_anchor = false;
+        if (s.open_size_dropdown == 100) { anchor_chip = chip_w; has_anchor = true; }
+        else if (s.open_size_dropdown == 101) { anchor_chip = chip_h; has_anchor = true; }
+
+        for (int idx = 0; idx < 11; ++idx) {
+            int ti = kActiveTabs[idx];
+            int col = idx / 6;
+            int row = idx % 6;
+            float cx = card_tabs.x + static_cast<float>(col) * col_w;
+            float ry = card_tabs.y + static_cast<float>(row) * row_h;
+            if (row > 0) {
+                c.draw_line({cx + 12.0f, ry}, {cx + col_w - 12.0f, ry}, border, 1.0f);
+            }
             ExpandedTab tab = static_cast<ExpandedTab>(ti);
-            draw_nav_icon(c, tab, {rx + 10.0f, ry + 12.0f}, 12.0f, muted);
-            draw_text_vcenter(c, tab_label(tab, lang), Rect{rx + 24.0f, ry, 100.0f, 24.0f},
-                              10.5f, FontWeight::SemiBold, false, white);
-            for (int m = 0; m < 4; ++m) {
-                Rect r_ts{rx + 128.0f + static_cast<float>(m) * 52.0f, ry + 1.0f, 48.0f, 22.0f};
-                bool on = (s.settings.tab_scale_mode[ti] == m);
-                draw_pill_btn(c, r_ts, tab_sz[m], on ? tp.pill_active_bg : tp.pill_bg,
-                              on ? Color{0, 0, 0, 0} : border,
-                              on ? tp.pill_active_text : white, 9.5f);
-                add_hit(out_hits, r_ts, HitAction::SelectTabScale, ti * 4 + m);
+            draw_nav_icon(c, tab, {cx + 20.0f, ry + row_h * 0.5f}, 11.5f, muted);
+            draw_text_vcenter(c, tab_label(tab, lang),
+                              Rect{cx + 34.0f, ry, col_w - 124.0f, row_h},
+                              10.5f, FontWeight::Medium, false, white);
+            int cur_m = std::max(0, std::min(4, s.settings.tab_scale_mode[ti]));
+            Rect chip_t{cx + col_w - 86.0f, ry + (row_h - 22.0f) * 0.5f, 74.0f, 22.0f};
+            draw_size_chip(chip_t, tab_sz_labels[cur_m], ti);
+            if (s.open_size_dropdown == ti) {
+                anchor_chip = chip_t;
+                has_anchor = true;
+            }
+        }
+
+        // Floating option strip popover for the open size dropdown
+        if (has_anchor) {
+            bool is_w = (s.open_size_dropdown == 100);
+            bool is_h = (s.open_size_dropdown == 101);
+            bool is_mail = (s.open_size_dropdown == static_cast<int>(ExpandedTab::Mail));
+            float pop_w = (is_w || is_h) ? 176.0f : (is_mail ? 256.0f : 212.0f);
+            float pop_h = 34.0f;
+            float px = std::max(detail.x + 6.0f, std::min(detail.x + detail.w - pop_w - 6.0f,
+                                                          anchor_chip.x + anchor_chip.w - pop_w));
+            float py = anchor_chip.y + anchor_chip.h + 4.0f;
+            if (py + pop_h > detail.y + detail.h - 2.0f) {
+                py = anchor_chip.y - pop_h - 4.0f;
+            }
+            Rect pop{px, py, pop_w, pop_h};
+            c.fill_rounded_rect(pop, 10.5f, 10.5f, 10.5f, 10.5f, tp.popover_bg);
+            c.stroke_rounded_rect(pop, 10.5f, 10.5f, 10.5f, 10.5f, tp.border_strong, 1.2f);
+            if (is_w) {
+                draw_segmented_capsule(c, s, pop.inset(3.0f, 3.0f), comp_w_opts, 3, w_idx,
+                                       HitAction::SelectIdleScaleX, nullptr, 10.0f, out_hits);
+            } else if (is_h) {
+                draw_segmented_capsule(c, s, pop.inset(3.0f, 3.0f), comp_h_opts, 3, h_idx,
+                                       HitAction::SelectIdleScaleY, nullptr, 9.8f, out_hits);
+            } else if (is_mail) {
+                int ti = static_cast<int>(ExpandedTab::Mail);
+                const char* mail_sz[5] = {"0.75x", "1x", "1.15x", "1.25x", "1.5x"};
+                int params[5] = {ti * 5 + 0, ti * 5 + 1, ti * 5 + 4, ti * 5 + 2, ti * 5 + 3};
+                int cur_m = std::max(0, std::min(4, s.settings.tab_scale_mode[ti]));
+                int active_pos = (cur_m == 4) ? 2 : (cur_m >= 2 ? cur_m + 1 : cur_m);
+                draw_segmented_capsule(c, s, pop.inset(3.0f, 3.0f), mail_sz, 5, active_pos,
+                                       HitAction::SelectTabScale, params, 9.5f, out_hits);
+            } else if (s.open_size_dropdown >= 0 && s.open_size_dropdown < 12) {
+                int ti = s.open_size_dropdown;
+                int params[4] = {ti * 5 + 0, ti * 5 + 1, ti * 5 + 2, ti * 5 + 3};
+                int cur_m = std::max(0, std::min(3, s.settings.tab_scale_mode[ti]));
+                draw_segmented_capsule(c, s, pop.inset(3.0f, 3.0f), tab_sz, 4, cur_m,
+                                       HitAction::SelectTabScale, params, 9.8f, out_hits);
             }
         }
     } else if (s.settings_tab == SettingsTab::Apps) {
+        draw_text_vcenter(c, tr_text(lang, "Visible Apps", "Görünür Uygulamalar"),
+                          Rect{detail.x + 4.0f, detail.y, 240.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_cap{detail.x, detail.y + 18.0f, detail.w, 48.0f};
+        draw_glass_card(c, card_cap, 13.0f, false, false);
+
         draw_text_vcenter(c, tr_text(lang, "Visible Apps Count:", "Görünür Uygulama Sayısı:"),
-                          Rect{body.x + 16.0f, body.y + 14.0f, 168.0f, 26.0f}, 11.5f, FontWeight::SemiBold, false, white);
+                          Rect{card_cap.x + 14.0f, card_cap.y, 260.0f, card_cap.h},
+                          11.0f, FontWeight::Medium, false, white);
         int cur_cap = sanitize_apps_max_count(s.settings.apps_max_count);
+        const char* cap_lbls[3] = {"8", "12", "16"};
         const int cap_vals[3] = {8, 12, 16};
-        for (int i = 0; i < 3; ++i) {
-            Rect rc{body.x + 190.0f + static_cast<float>(i) * 60.0f, body.y + 14.0f, 52.0f, 26.0f};
-            bool on = (cur_cap == cap_vals[i]);
-            draw_pill_btn(c, rc, std::to_string(cap_vals[i]), on ? tp.pill_active_bg : tp.pill_bg,
-                          on ? Color{0, 0, 0, 0} : border, on ? tp.pill_active_text : white, 10.5f);
-            add_hit(out_hits, rc, HitAction::SelectAppsMaxCount, cap_vals[i]);
-        }
-        draw_text_vcenter(c, tr_text(lang, "Tab scale: Size tab", "Sekme boyutu: Boyut sekmesi"),
-                          Rect{body.x + body.w - 230.0f, body.y + 14.0f, 214.0f, 26.0f},
-                          10.0f, FontWeight::Regular, false, muted, TextAlign::Right);
+        int cur_idx = (cur_cap == 16) ? 2 : (cur_cap == 12 ? 1 : 0);
+        Rect cap_seg{card_cap.x + card_cap.w - 180.0f, card_cap.y + 11.0f, 166.0f, 26.0f};
+        draw_segmented_capsule(c, s, cap_seg, cap_lbls, 3, cur_idx,
+                               HitAction::SelectAppsMaxCount, cap_vals, 10.2f, out_hits);
 
-        c.draw_line({body.x + 16.0f, body.y + 48.0f}, {body.x + body.w - 16.0f, body.y + 48.0f}, border, 1.0f);
-        draw_text_vcenter(c, tr_text(lang, "Top Bar Tab Order", "Üst Çubuk Sekme Sırası"),
-                          Rect{body.x + 16.0f, body.y + 55.0f, 240.0f, 22.0f}, 11.5f, FontWeight::SemiBold, false, white);
-        Rect r_rst{body.x + body.w - 130.0f, body.y + 55.0f, 114.0f, 22.0f};
-        draw_pill_btn(c, r_rst, tr_text(lang, "Reset Order", "Sırayı Sıfırla"), tp.pill_bg, border, white, 10.0f);
-        add_hit(out_hits, r_rst, HitAction::ResetTabOrder);
+        // Clean tip explaining direct interactive bottom dock drag-and-drop reordering
+        Rect card_tip{detail.x, detail.y + 80.0f, detail.w, 92.0f};
+        draw_glass_card(c, card_tip, 13.0f, false, false);
+        Point ic{card_tip.x + 30.0f, card_tip.y + 34.0f};
+        c.fill_circle(ic, 14.0f, tp.pill_bg);
+        c.stroke_circle(ic, 14.0f, tp.border_strong, 1.0f);
+        c.draw_line({ic.x - 5.0f, ic.y - 2.4f}, {ic.x + 5.0f, ic.y - 2.4f}, white, 1.3f);
+        c.draw_line({ic.x + 2.5f, ic.y - 4.6f}, {ic.x + 5.0f, ic.y - 2.4f}, white, 1.3f);
+        c.draw_line({ic.x - 5.0f, ic.y + 2.4f}, {ic.x + 5.0f, ic.y + 2.4f}, white, 1.3f);
+        c.draw_line({ic.x - 2.5f, ic.y + 4.6f}, {ic.x - 5.0f, ic.y + 2.4f}, white, 1.3f);
 
-        int ord[11];
-        for (int i = 0; i < 11; ++i) ord[i] = s.settings.tab_order[i];
-        sanitize_tab_order(ord);
-
-        const float gap_x = 8.0f;
-        const float gap_y = 10.0f;
-        const float cw = (body.w - 28.0f - 5.0f * gap_x) / 6.0f;
-        const float ch = 78.0f;
-        for (int slot = 0; slot < 12; ++slot) {
-            int row = slot / 6;
-            int col = slot % 6;
-            Rect card{body.x + 14.0f + static_cast<float>(col) * (cw + gap_x),
-                      body.y + 84.0f + static_cast<float>(row) * (ch + gap_y),
-                      cw, ch};
-            bool is_settings_slot = (slot == 11);
-            c.fill_rounded_rect(card, 10.0f, 10.0f, 10.0f, 10.0f, is_settings_slot ? tp.card : tp.card_alt);
-            c.stroke_rounded_rect(card, 10.0f, 10.0f, 10.0f, 10.0f, border, 1.0f);
-
-            ExpandedTab tab = is_settings_slot ? ExpandedTab::Settings : static_cast<ExpandedTab>(ord[slot]);
-            draw_text_vcenter(c, std::to_string(slot + 1), Rect{card.x + 7.0f, card.y + 5.0f, 20.0f, 14.0f},
-                              9.0f, FontWeight::Bold, true, dim);
-            draw_nav_icon(c, tab, {card.x + cw * 0.5f, card.y + 20.0f}, 13.5f, is_settings_slot ? muted : white);
-            draw_text_vcenter(c, tab_label(tab, lang), Rect{card.x + 4.0f, card.y + 32.0f, cw - 8.0f, 16.0f},
-                              9.8f, FontWeight::SemiBold, false, is_settings_slot ? muted : white, TextAlign::Center);
-
-            if (is_settings_slot) {
-                draw_text_vcenter(c, tr_text(lang, "pinned", "sabit"), Rect{card.x + 6.0f, card.y + ch - 23.0f, cw - 12.0f, 18.0f},
-                                  9.2f, FontWeight::Medium, false, dim, TextAlign::Center);
-            } else {
-                float bw = (cw - 14.0f) * 0.5f;
-                Rect r_l{card.x + 5.0f, card.y + ch - 24.0f, bw, 19.0f};
-                Rect r_r{card.x + 9.0f + bw, card.y + ch - 24.0f, bw, 19.0f};
-                bool can_l = (slot > 0);
-                bool can_r = (slot < 10);
-                draw_pill_btn(c, r_l, "<", can_l ? tp.pill_bg : tp.card, border, can_l ? white : dim, 10.0f);
-                draw_pill_btn(c, r_r, ">", can_r ? tp.pill_bg : tp.card, border, can_r ? white : dim, 10.0f);
-                if (can_l) add_hit(out_hits, r_l, HitAction::MoveTabOrder, slot * 2 + 0);
-                if (can_r) add_hit(out_hits, r_r, HitAction::MoveTabOrder, slot * 2 + 1);
-            }
-        }
+        draw_text_vcenter(c, tr_text(lang, "Arrange Bottom Dock Directly", "Alt Çubuğu Doğrudan Düzenleyin"),
+                          Rect{card_tip.x + 54.0f, card_tip.y + 14.0f, card_tip.w - 70.0f, 18.0f},
+                          11.8f, FontWeight::SemiBold, false, white);
+        c.draw_text(tr_text(lang, "Tap the circular reorder button at the far right of the bottom dock, then drag icons left or right.",
+                            "Alt çubuğun en sağındaki yuvarlak sıralama tuşuna basın, ardından simgeleri sağa sola sürükleyip bırakın."),
+                    Rect{card_tip.x + 54.0f, card_tip.y + 35.0f, card_tip.w - 70.0f, 44.0f},
+                    10.4f, FontWeight::Regular, false, muted, TextAlign::Left, true);
     } else if (s.settings_tab == SettingsTab::PikoAI) {
-        draw_text_vcenter(c, tr_text(lang, "Provider:", "Sağlayıcı:"), Rect{body.x + 18.0f, body.y + 18.0f, 74.0f, 24.0f}, 11.0f, FontWeight::Medium, false, muted);
-        const char* provs[3] = {"Gemini", "OpenAI", "Anthropic"};
-        for (int i = 0; i < 3; ++i) {
-            bool active = (static_cast<int>(s.settings.ai_provider) == i);
-            Rect rp{body.x + 94.0f + static_cast<float>(i) * 88.0f, body.y + 18.0f, 82.0f, 24.0f};
-            draw_pill_btn(c, rp, provs[i], active ? tp.pill_active_bg : tp.pill_bg, active ? Color{0, 0, 0, 0} : border,
-                          active ? tp.pill_active_text : white, 10.5f);
-            add_hit(out_hits, rp, HitAction::SelectAiProvider, i);
-        }
-
-        Rect r_getk{body.x + body.w - 122.0f, body.y + 18.0f, 106.0f, 24.0f};
-        draw_text_vcenter(c, tr_text(lang, "Get key ↗", "Anahtar al ↗"), r_getk, 10.5f, FontWeight::Medium, false, muted, TextAlign::Right);
+        draw_text_vcenter(c, "Piko AI", Rect{detail.x + 4.0f, detail.y, 180.0f, 16.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect r_getk{detail.x + detail.w - 118.0f, detail.y, 114.0f, 16.0f};
+        draw_text_vcenter(c, tr_text(lang, "Get key ↗", "Anahtar al ↗"), r_getk,
+                          10.2f, FontWeight::Medium, false, muted, TextAlign::Right);
         add_hit(out_hits, r_getk, HitAction::OpenAiKeyUrl);
 
-        draw_text_vcenter(c, "API Key:", Rect{body.x + 18.0f, body.y + 60.0f, 74.0f, 26.0f}, 11.0f, FontWeight::Medium, false, muted);
-        Rect r_key{body.x + 94.0f, body.y + 59.0f, body.w - 282.0f, 26.0f};
-        c.fill_rounded_rect(r_key, 8, 8, 8, 8, (s.focused_text_field == 1 && s.text_select_all) ? sel_fill : tp.input_bg);
-        c.stroke_rounded_rect(r_key, 8, 8, 8, 8, s.focused_text_field == 1 ? tp.border_strong : border, 1.0f);
-        std::string kd = s.settings.api_key.empty() ? tr_text(lang, "Click and paste API key...", "Tıklayıp API anahtarı yapıştırın...")
-                                                  : (mask_secret(s.settings.api_key) + (s.focused_text_field == 1 ? "|" : ""));
-        draw_text_vcenter(c, kd, r_key.inset(8.0f, 0.0f), 10.5f, FontWeight::Regular, !s.settings.api_key.empty(), s.settings.api_key.empty() ? muted : white);
+        Rect card_ai{detail.x, detail.y + 20.0f, detail.w, 150.0f};
+        draw_glass_card(c, card_ai, 13.0f, false, false);
+
+        // Row 1: Provider segmented capsule
+        draw_text_vcenter(c, tr_text(lang, "Provider:", "Sağlayıcı:"),
+                          Rect{card_ai.x + 14.0f, card_ai.y + 11.0f, 90.0f, 26.0f}, 11.0f, FontWeight::Medium, false, white);
+        const char* provs[3] = {"Gemini", "OpenAI", "Anthropic"};
+        Rect prov_cap{card_ai.x + 110.0f, card_ai.y + 11.0f, 276.0f, 26.0f};
+        draw_segmented_capsule(c, s, prov_cap, provs, 3, static_cast<int>(s.settings.ai_provider),
+                               HitAction::SelectAiProvider, nullptr, 10.2f, out_hits);
+
+        c.draw_line({card_ai.x + 14.0f, card_ai.y + 49.0f}, {card_ai.x + card_ai.w - 14.0f, card_ai.y + 49.0f}, border, 1.0f);
+
+        // Row 2: API Key
+        draw_text_vcenter(c, "API Key:", Rect{card_ai.x + 14.0f, card_ai.y + 60.0f, 90.0f, 28.0f}, 11.0f, FontWeight::Medium, false, white);
+        Rect r_key{card_ai.x + 110.0f, card_ai.y + 60.0f, card_ai.w - 294.0f, 28.0f};
+        c.fill_rounded_rect(r_key, 8.0f, 8.0f, 8.0f, 8.0f,
+                            (s.focused_text_field == 1 && s.text_select_all) ? sel_fill : tp.input_bg);
+        c.stroke_rounded_rect(r_key, 8.0f, 8.0f, 8.0f, 8.0f,
+                              s.focused_text_field == 1 ? tp.border_strong : border, 1.0f);
+        std::string kd = s.settings.api_key.empty()
+                             ? tr_text(lang, "Click and paste API key...", "Tıklayıp API anahtarı yapıştırın...")
+                             : (mask_secret(s.settings.api_key) + (s.focused_text_field == 1 ? "|" : ""));
+        draw_text_vcenter(c, kd, r_key.inset(10.0f, 0.0f), 10.5f, FontWeight::Regular,
+                          !s.settings.api_key.empty(), s.settings.api_key.empty() ? muted : white);
         add_hit(out_hits, r_key, HitAction::EditApiKey);
 
-        Rect r_clr{r_key.x + r_key.w + 6.0f, body.y + 59.0f, 28.0f, 26.0f};
+        Rect r_clr{r_key.x + r_key.w + 6.0f, card_ai.y + 60.0f, 28.0f, 28.0f};
         draw_pill_btn(c, r_clr, "×", tp.pill_bg, border, muted, 12.0f);
         add_hit(out_hits, r_clr, HitAction::ClearApiKey);
 
-        Rect r_save{r_clr.x + 34.0f, body.y + 59.0f, 68.0f, 26.0f};
+        Rect r_save{r_clr.x + 34.0f, card_ai.y + 60.0f, 70.0f, 28.0f};
         draw_pill_btn(c, r_save, tr_text(lang, "Save", "Kaydet"), tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 10.5f);
         add_hit(out_hits, r_save, HitAction::SaveAiSettings);
 
-        Rect r_test{r_save.x + 74.0f, body.y + 59.0f, 62.0f, 26.0f};
+        Rect r_test{r_save.x + 76.0f, card_ai.y + 60.0f, 60.0f, 28.0f};
         draw_pill_btn(c, r_test, "Test", tp.pill_bg, border, white, 10.5f);
         add_hit(out_hits, r_test, HitAction::TestAiSettings);
 
-        draw_text_vcenter(c, "Model:", Rect{body.x + 18.0f, body.y + 102.0f, 74.0f, 26.0f}, 11.0f, FontWeight::Medium, false, muted);
-        float mod_w = (s.settings.ai_provider == AiProvider::Gemini) ? 210.0f : 260.0f;
-        Rect r_mod{body.x + 94.0f, body.y + 101.0f, mod_w, 26.0f};
-        c.fill_rounded_rect(r_mod, 8, 8, 8, 8, (s.focused_text_field == 2 && s.text_select_all) ? sel_fill : tp.input_bg);
-        c.stroke_rounded_rect(r_mod, 8, 8, 8, 8, s.focused_text_field == 2 ? tp.border_strong : border, 1.0f);
-        draw_text_vcenter(c, s.settings.ai_model + (s.focused_text_field == 2 ? "|" : ""), r_mod.inset(8.0f, 0.0f), 10.5f, FontWeight::Regular, true, white);
-        add_hit(out_hits, r_mod, HitAction::EditAiModel);
+        c.draw_line({card_ai.x + 14.0f, card_ai.y + 100.0f}, {card_ai.x + card_ai.w - 14.0f, card_ai.y + 100.0f}, border, 1.0f);
 
+        // Row 3: Model
+        draw_text_vcenter(c, "Model:", Rect{card_ai.x + 14.0f, card_ai.y + 111.0f, 90.0f, 28.0f}, 11.0f, FontWeight::Medium, false, white);
         if (s.settings.ai_provider == AiProvider::Gemini) {
-            static constexpr const char* kPreLbl[4] = {"Hydrogen 4", "Carbon 4", "3.5-lite", "3.1-lite"};
-            static constexpr const char* kPreMod[4] = {"gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"};
-            float px = body.x + 314.0f;
-            float pw[4] = {92.0f, 78.0f, 76.0f, 76.0f};
-            for (int i = 0; i < 4; ++i) {
-                Rect r_pr{px, body.y + 102.0f, pw[i], 24.0f};
-                bool on = (s.settings.ai_model == kPreMod[i]);
-                draw_pill_btn(c, r_pr, kPreLbl[i], on ? tp.pill_active_bg : tp.pill_bg,
-                              on ? Color{0, 0, 0, 0} : border,
-                              on ? tp.pill_active_text : muted, 9.5f);
-                add_hit(out_hits, r_pr, HitAction::SelectAiModelPreset, i);
-                px += pw[i] + 6.0f;
-            }
+            Rect r_mod{card_ai.x + 110.0f, card_ai.y + 111.0f, 240.0f, 28.0f};
+            c.fill_rounded_rect(r_mod, 8.0f, 8.0f, 8.0f, 8.0f, tp.pill_bg);
+            c.stroke_rounded_rect(r_mod, 8.0f, 8.0f, 8.0f, 8.0f, border, 1.0f);
+            c.fill_circle({r_mod.x + 14.0f, r_mod.y + 14.0f}, 3.5f, tp.hi);
+            draw_text_vcenter(c, "Gemini 3.5 Flash-Lite",
+                              Rect{r_mod.x + 24.0f, r_mod.y, r_mod.w - 32.0f, r_mod.h},
+                              10.5f, FontWeight::SemiBold, true, white);
+        } else {
+            Rect r_mod{card_ai.x + 110.0f, card_ai.y + 111.0f, 276.0f, 28.0f};
+            c.fill_rounded_rect(r_mod, 8.0f, 8.0f, 8.0f, 8.0f,
+                                (s.focused_text_field == 2 && s.text_select_all) ? sel_fill : tp.input_bg);
+            c.stroke_rounded_rect(r_mod, 8.0f, 8.0f, 8.0f, 8.0f,
+                                  s.focused_text_field == 2 ? tp.border_strong : border, 1.0f);
+            draw_text_vcenter(c, s.settings.ai_model + (s.focused_text_field == 2 ? "|" : ""),
+                              r_mod.inset(10.0f, 0.0f), 10.5f, FontWeight::Regular, true, white);
+            add_hit(out_hits, r_mod, HitAction::EditAiModel);
         }
 
-        draw_text_vcenter(c, tr_text(lang, "Tab size is now in Settings > Size.", "Sekme boyutu artık Ayarlar > Boyut altında."),
-                          Rect{body.x + 18.0f, body.y + 146.0f, body.w - 36.0f, 18.0f}, 10.5f, FontWeight::Regular, false, dim);
-
-        std::string st_txt = tr_text(lang, "Stored locally in config.json (0600). Hydrogen 4 auto-falls back if busy.",
-                                     "Anahtarlar yerelde (config.json) saklanır. Hydrogen 4 yoğunsa hızlı yedek modele geçer.");
+        Rect card_st{detail.x, detail.y + 182.0f, detail.w, detail.h - 182.0f};
+        draw_glass_card(c, card_st, 13.0f, false, false);
+        std::string st_txt = tr_text(lang, "Stored locally in config.json (0600). Gemini always uses 3.5 Flash-Lite for fast replies.",
+                                     "Anahtarlar yerelde (config.json) saklanır. Gemini hızlı yanıt için her zaman 3.5 Flash-Lite kullanır.");
         Color st_col = muted;
         if (s.ai_testing) {
             st_txt = tr_text(lang, "Testing connection...", "Bağlantı test ediliyor...");
             st_col = white;
         } else if (!s.ai_test_status.empty()) {
             st_txt = s.ai_test_status;
-            st_col = s.ai_test_ok ? green : red;
+            st_col = s.ai_test_ok ? tp.hi : tp.mid;
         }
-        c.draw_text(st_txt, Rect{body.x + 18.0f, body.y + body.h - 42.0f, body.w - 36.0f, 34.0f},
-                    10.0f, FontWeight::Medium, false, st_col, TextAlign::Left, true);
+        c.fill_circle({card_st.x + 18.0f, card_st.y + 24.0f}, 3.5f, s.ai_test_ok ? tp.hi : tp.soft);
+        c.draw_text(st_txt, Rect{card_st.x + 30.0f, card_st.y + 15.0f, card_st.w - 46.0f, card_st.h - 24.0f},
+                    10.5f, FontWeight::Medium, false, st_col, TextAlign::Left, true);
     } else if (s.settings_tab == SettingsTab::Gmail) {
         draw_text_vcenter(c, tr_text(lang, "Gmail (App Password / IMAPS)", "Gmail (Uygulama Şifresi / IMAPS)"),
-                          Rect{body.x + 18.0f, body.y + 16.0f, body.w - 160.0f, 24.0f},
-                          11.5f, FontWeight::SemiBold, false, white);
-
-        Rect r_apurl{body.x + body.w - 134.0f, body.y + 16.0f, 118.0f, 24.0f};
-        draw_text_vcenter(c, tr_text(lang, "Get App Pass ↗", "Şifre Al ↗"), r_apurl, 10.0f, FontWeight::Medium, false, muted, TextAlign::Right);
+                          Rect{detail.x + 4.0f, detail.y, detail.w - 130.0f, 16.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect r_apurl{detail.x + detail.w - 122.0f, detail.y, 118.0f, 16.0f};
+        draw_text_vcenter(c, tr_text(lang, "Get App Pass ↗", "Şifre Al ↗"), r_apurl,
+                          10.2f, FontWeight::Medium, false, muted, TextAlign::Right);
         add_hit(out_hits, r_apurl, HitAction::OpenAppPasswordUrl);
 
-        draw_text_vcenter(c, tr_text(lang, "Email:", "E-posta:"), Rect{body.x + 18.0f, body.y + 56.0f, 76.0f, 24.0f}, 10.5f, FontWeight::Medium, false, muted);
-        Rect r_em{body.x + 96.0f, body.y + 55.0f, body.w - 114.0f, 24.0f};
-        c.fill_rounded_rect(r_em, 7, 7, 7, 7, (s.focused_text_field == 8 && s.text_select_all) ? sel_fill : tp.input_bg);
-        c.stroke_rounded_rect(r_em, 7, 7, 7, 7, s.focused_text_field == 8 ? tp.border_strong : border, 1.0f);
-        std::string emd = s.settings.gmail_email.empty() ? "name@gmail.com" : (s.settings.gmail_email + (s.focused_text_field == 8 ? "|" : ""));
-        draw_text_vcenter(c, emd, r_em.inset(8.0f, 0.0f), 10.5f, FontWeight::Regular, false, s.settings.gmail_email.empty() ? muted : white);
+        Rect card_gm{detail.x, detail.y + 20.0f, detail.w, 152.0f};
+        draw_glass_card(c, card_gm, 13.0f, false, false);
+
+        draw_text_vcenter(c, tr_text(lang, "Email:", "E-posta:"),
+                          Rect{card_gm.x + 14.0f, card_gm.y + 11.0f, 86.0f, 28.0f}, 11.0f, FontWeight::Medium, false, white);
+        Rect r_em{card_gm.x + 104.0f, card_gm.y + 11.0f, card_gm.w - 118.0f, 28.0f};
+        c.fill_rounded_rect(r_em, 8.0f, 8.0f, 8.0f, 8.0f,
+                            (s.focused_text_field == 8 && s.text_select_all) ? sel_fill : tp.input_bg);
+        c.stroke_rounded_rect(r_em, 8.0f, 8.0f, 8.0f, 8.0f,
+                              s.focused_text_field == 8 ? tp.border_strong : border, 1.0f);
+        std::string emd = s.settings.gmail_email.empty() ? "name@gmail.com"
+                                                         : (s.settings.gmail_email + (s.focused_text_field == 8 ? "|" : ""));
+        draw_text_vcenter(c, emd, r_em.inset(10.0f, 0.0f), 10.8f, FontWeight::Regular, false,
+                          s.settings.gmail_email.empty() ? muted : white);
         add_hit(out_hits, r_em, HitAction::EditGmailEmail);
 
-        draw_text_vcenter(c, tr_text(lang, "App Pass:", "Uyg. Şifresi:"), Rect{body.x + 18.0f, body.y + 92.0f, 76.0f, 24.0f}, 10.5f, FontWeight::Medium, false, muted);
-        Rect r_pw{body.x + 96.0f, body.y + 91.0f, body.w - 148.0f, 24.0f};
-        c.fill_rounded_rect(r_pw, 7, 7, 7, 7, (s.focused_text_field == 9 && s.text_select_all) ? sel_fill : tp.input_bg);
-        c.stroke_rounded_rect(r_pw, 7, 7, 7, 7, s.focused_text_field == 9 ? tp.border_strong : border, 1.0f);
+        c.draw_line({card_gm.x + 14.0f, card_gm.y + 50.0f}, {card_gm.x + card_gm.w - 14.0f, card_gm.y + 50.0f}, border, 1.0f);
+
+        draw_text_vcenter(c, tr_text(lang, "App Pass:", "Uyg. Şifresi:"),
+                          Rect{card_gm.x + 14.0f, card_gm.y + 61.0f, 86.0f, 28.0f}, 11.0f, FontWeight::Medium, false, white);
+        Rect r_pw{card_gm.x + 104.0f, card_gm.y + 61.0f, card_gm.w - 152.0f, 28.0f};
+        c.fill_rounded_rect(r_pw, 8.0f, 8.0f, 8.0f, 8.0f,
+                            (s.focused_text_field == 9 && s.text_select_all) ? sel_fill : tp.input_bg);
+        c.stroke_rounded_rect(r_pw, 8.0f, 8.0f, 8.0f, 8.0f,
+                              s.focused_text_field == 9 ? tp.border_strong : border, 1.0f);
         std::string pwd = s.settings.gmail_app_password.empty()
                               ? tr_text(lang, "16-char Google App Password", "16 haneli Google Uygulama Şifresi")
                               : (mask_secret(s.settings.gmail_app_password) + (s.focused_text_field == 9 ? "|" : ""));
-        draw_text_vcenter(c, pwd, r_pw.inset(8.0f, 0.0f), 10.5f, FontWeight::Regular, !s.settings.gmail_app_password.empty(),
+        draw_text_vcenter(c, pwd, r_pw.inset(10.0f, 0.0f), 10.5f, FontWeight::Regular,
+                          !s.settings.gmail_app_password.empty(),
                           s.settings.gmail_app_password.empty() ? muted : white);
         add_hit(out_hits, r_pw, HitAction::EditGmailPassword);
 
-        Rect r_pclr{r_pw.x + r_pw.w + 6.0f, body.y + 91.0f, 28.0f, 24.0f};
-        draw_pill_btn(c, r_pclr, "×", tp.pill_bg, border, muted, 11.5f);
+        Rect r_pclr{r_pw.x + r_pw.w + 6.0f, card_gm.y + 61.0f, 28.0f, 28.0f};
+        draw_pill_btn(c, r_pclr, "×", tp.pill_bg, border, muted, 12.0f);
         add_hit(out_hits, r_pclr, HitAction::ClearGmailPassword);
 
-        Rect r_sync{body.x + 96.0f, body.y + 130.0f, 148.0f, 26.0f};
-        draw_pill_btn(c, r_sync, tr_text(lang, "Connect & Sync", "Bağlan ve Eşitle"), tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 10.5f);
+        c.draw_line({card_gm.x + 14.0f, card_gm.y + 101.0f}, {card_gm.x + card_gm.w - 14.0f, card_gm.y + 101.0f}, border, 1.0f);
+
+        Rect r_sync{card_gm.x + 14.0f, card_gm.y + 112.0f, 152.0f, 28.0f};
+        draw_pill_btn(c, r_sync, tr_text(lang, "Connect & Sync", "Bağlan ve Eşitle"),
+                      tp.pill_active_bg, Color{0, 0, 0, 0}, tp.pill_active_text, 10.8f);
         add_hit(out_hits, r_sync, HitAction::SaveAndSyncGmail);
 
         if (s.mail.configured || !s.settings.gmail_email.empty()) {
-            Rect r_disc{body.x + 252.0f, body.y + 130.0f, 112.0f, 26.0f};
+            Rect r_disc{card_gm.x + 174.0f, card_gm.y + 112.0f, 120.0f, 28.0f};
             draw_pill_btn(c, r_disc, tr_text(lang, "Disconnect", "Bağlantıyı Kes"), tp.pill_bg, border, muted, 10.5f);
             add_hit(out_hits, r_disc, HitAction::DisconnectGmail);
         }
 
-        draw_text_vcenter(c, tr_text(lang, "Tab size is now in Settings > Size.", "Sekme boyutu artık Ayarlar > Boyut altında."),
-                          Rect{body.x + 18.0f, body.y + 170.0f, body.w - 36.0f, 18.0f}, 10.0f, FontWeight::Regular, false, dim);
-
+        Rect card_gst{detail.x, detail.y + 184.0f, detail.w, detail.h - 184.0f};
+        draw_glass_card(c, card_gst, 13.0f, false, false);
         std::string g_st = tr_text(lang, "Requires 2-Step Verification and a 16-char App Password (not regular password).",
                                    "2 Adımlı Doğrulama açık olmalı; normal şifre değil 16 haneli Uygulama Şifresi gerekir.");
         Color g_col = muted;
@@ -1853,39 +2321,184 @@ void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<H
             g_col = white;
         } else if (!s.mail.error.empty()) {
             g_st = s.mail.error;
-            g_col = red;
+            g_col = tp.mid;
         } else if (s.mail.connected) {
             g_st = tr_text(lang, "Connected · Primary unread: ", "Bağlı · Birincil okunmamış: ") + std::to_string(s.mail.unread_count) +
                    tr_text(lang, ", Today: ", ", Bugün: ") + std::to_string(s.mail.today_unread);
-            g_col = green;
+            g_col = tp.hi;
         }
-        c.draw_text(g_st, Rect{body.x + 18.0f, body.y + body.h - 42.0f, body.w - 36.0f, 34.0f},
-                    10.0f, FontWeight::Medium, false, g_col, TextAlign::Left, true);
-    } else {
-        struct Sc { const char* mk; const char* wk; const char* en; const char* tr; int id; };
-        Sc sc[5] = {
-            {"Ctrl+Opt+Space", "Alt+Shift+Space", "Expand / Collapse", "Aç / Kapat", 1},
-            {"Ctrl+Opt+T", "Alt+Shift+T", "Start / Pause Timer", "Sayacı Başlat / Durdur", 2},
-            {"Ctrl+Opt+S", "Alt+Shift+S", "Start / Pause Watch", "Kronometre Başlat / Durdur", 3},
-            {"Ctrl+Opt+A", "Alt+Shift+A", "Ask Piko (Screen)", "Ekranı Piko'ya Sor", 4},
-            {"Ctrl+Opt+I", "Alt+Shift+I", "Hide / Show Island", "Gizle / Göster", 5},
-        };
-        for (int i = 0; i < 5; ++i) {
-            float cx = (i < 3) ? (body.x + 18.0f) : (body.x + body.w * 0.5f + 8.0f);
-            float ry = body.y + 24.0f + static_cast<float>(i % 3) * 46.0f;
-            bool ok = s.hotkey_bound[sc[i].id];
-            c.fill_circle({cx + 6.0f, ry + 10.0f}, 3.5f, ok ? green : red);
-            draw_text_vcenter(c, s.is_macos ? sc[i].mk : sc[i].wk, Rect{cx + 18.0f, ry, 126.0f, 20.0f}, 10.5f, FontWeight::SemiBold, true, white);
-            draw_text_vcenter(c, tr_text(lang, sc[i].en, sc[i].tr), Rect{cx + 146.0f, ry, 180.0f, 20.0f}, 10.5f, FontWeight::Regular, false, muted);
-        }
-        draw_text_vcenter(c, tr_text(lang, "Click pill to open · Drop files/folders on pill for Tray · Right-click for Quick Menu",
-                                     "Açmak için adaya tıklayın · Dosya/klasörü tepsiye sürükleyin · Sağ tık: Hızlı Menü"),
-                          Rect{body.x + 14.0f, body.y + body.h - 26.0f, body.w - 28.0f, 16.0f}, 10.0f, FontWeight::Regular, false, muted, TextAlign::Center);
-    }
+        c.fill_circle({card_gst.x + 18.0f, card_gst.y + 24.0f}, 3.5f, s.mail.connected ? tp.hi : tp.soft);
+        c.draw_text(g_st, Rect{card_gst.x + 30.0f, card_gst.y + 15.0f, card_gst.w - 46.0f, card_gst.h - 24.0f},
+                    10.5f, FontWeight::Medium, false, g_col, TextAlign::Left, true);
+    } else if (s.settings_tab == SettingsTab::Shortcuts) {
+        draw_text_vcenter(c, tr_text(lang, "Global Shortcuts", "Genel Kısayollar"),
+                          Rect{detail.x + 4.0f, detail.y, 240.0f, 16.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        draw_text_vcenter(c, tr_text(lang, "Click any row to change", "Değiştirmek için tıklayın"),
+                          Rect{detail.x + detail.w - 220.0f, detail.y, 216.0f, 16.0f},
+                          9.6f, FontWeight::Regular, false, dim, TextAlign::Right);
+        Rect card_sc{detail.x, detail.y + 20.0f, detail.w, 232.0f};
+        draw_glass_card(c, card_sc, 13.0f, false, false);
 
-    if (!s.status_banner.empty() && s.settings_tab != SettingsTab::Theme) {
-        draw_text_vcenter(c, s.status_banner, Rect{body.x + body.w - 190.0f, body.y + body.h - 24.0f, 174.0f, 16.0f},
-                          9.8f, FontWeight::SemiBold, false, green, TextAlign::Right);
+        struct Sc { const char* en; const char* tr; int id; };
+        Sc sc[5] = {
+            {"Expand / Collapse", "Aç / Kapat", 1},
+            {"Start / Pause Timer", "Sayacı Başlat / Durdur", 2},
+            {"Start / Pause Watch", "Kronometre Başlat / Durdur", 3},
+            {"Ask Piko (Screen)", "Ekranı Piko'ya Sor", 4},
+            {"Hide / Show Island", "Gizle / Göster", 5},
+        };
+        const float row_h = card_sc.h / 5.0f;
+        for (int i = 0; i < 5; ++i) {
+            float ry = card_sc.y + static_cast<float>(i) * row_h;
+            Rect r_row{card_sc.x + 4.0f, ry + 2.0f, card_sc.w - 8.0f, row_h - 4.0f};
+            bool rec = (s.recording_hotkey_id == sc[i].id);
+            bool hov = (!rec && s.hovered_action == HitAction::StartRecordHotkey && s.hovered_param == sc[i].id);
+            if (i > 0) {
+                c.draw_line({card_sc.x + 14.0f, ry}, {card_sc.x + card_sc.w - 14.0f, ry}, border, 1.0f);
+            }
+            if (rec || hov) {
+                c.fill_rounded_rect(r_row, 8.0f, 8.0f, 8.0f, 8.0f,
+                                    rec ? tp.card_hover : tp.card_alt);
+            }
+            bool ok = s.hotkey_bound[sc[i].id];
+            if (rec) {
+                float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(s.elapsed_anim_sec) * 6.5f);
+                c.fill_circle({card_sc.x + 22.0f, ry + row_h * 0.5f}, 4.0f, Color::rgba(10, 132, 255, pulse));
+            } else if (ok) {
+                c.fill_circle({card_sc.x + 22.0f, ry + row_h * 0.5f}, 3.6f, tp.hi);
+            } else {
+                c.stroke_circle({card_sc.x + 22.0f, ry + row_h * 0.5f}, 3.6f, dim, 1.2f);
+            }
+            draw_text_vcenter(c, tr_text(lang, sc[i].en, sc[i].tr),
+                              Rect{card_sc.x + 36.0f, ry, card_sc.w - 230.0f, row_h},
+                              11.2f, FontWeight::Medium, false, white);
+
+            std::string key_str = rec
+                                      ? tr_text(lang, "Press keys... (Esc)", "Tuşlara basın... (Esc)")
+                                      : format_hotkey_binding(s.settings.hotkeys[i], sc[i].id, s.is_macos);
+            float kw = std::max(126.0f, c.measure_text_width(key_str, 10.2f, FontWeight::SemiBold, !rec) + 24.0f);
+            Rect r_kbd{card_sc.x + card_sc.w - kw - 14.0f, ry + (row_h - 25.0f) * 0.5f, kw, 25.0f};
+            c.fill_rounded_rect(r_kbd, 7.5f, 7.5f, 7.5f, 7.5f,
+                                rec ? Color::rgba(10, 132, 255, 0.28f) : (hov ? tp.card_hover : tp.input_bg));
+            c.stroke_rounded_rect(r_kbd, 7.5f, 7.5f, 7.5f, 7.5f,
+                                  rec ? Color::rgba(10, 132, 255, 0.95f) : (hov ? tp.border_strong : border),
+                                  rec ? 1.35f : 1.0f);
+            draw_text_vcenter(c, key_str, r_kbd, 10.0f, FontWeight::SemiBold, !rec, white, TextAlign::Center);
+            add_hit(out_hits, r_row, HitAction::StartRecordHotkey, sc[i].id);
+        }
+
+        draw_text_vcenter(c, tr_text(lang, "Click any shortcut to customize · Drop files on pill for Tray · Right-click for Quick Menu",
+                                     "Değiştirmek için kısayola tıklayın · Dosyayı tepsiye sürükleyin · Sağ tık: Hızlı Menü"),
+                          Rect{detail.x + 6.0f, detail.y + 264.0f, detail.w - 12.0f, 20.0f},
+                          9.8f, FontWeight::Regular, false, dim, TextAlign::Center);
+    } else {
+        // SettingsTab::Hardware (Pure Zero-Install Native System CPU % + GPU % + GPU °C)
+        Rect card_live{detail.x, detail.y, detail.w, 86.0f};
+        draw_glass_card(c, card_live, 13.0f, false, s.hw.hwinfo_connected);
+
+        c.fill_circle({card_live.x + 16.0f, card_live.y + 18.0f}, 3.6f, s.hw.hwinfo_connected ? tp.hi : tp.soft);
+        const char* hw_title = s.hw.hwinfo_connected
+                                   ? tr_text(lang, "System Sensors Active", "Sistem Sensörleri Aktif")
+                                   : tr_text(lang, "Waiting for Sensors", "Sensörler Bekleniyor");
+        draw_text_vcenter(c, hw_title,
+                          Rect{card_live.x + 26.0f, card_live.y + 9.0f, 210.0f, 18.0f},
+                          11.0f, FontWeight::SemiBold, false, white);
+        std::string tip_str;
+        if (s.hw.hwinfo_connected) {
+            tip_str = s.hw.gpu_name.empty()
+                          ? std::string(tr_text(lang, "Live", "Canlı Veri"))
+                          : (s.hw.gpu_name + " · " + tr_text(lang, "Live", "Canlı Veri"));
+        } else {
+            tip_str = tr_text(lang, "Direct Windows Telemetry", "Doğrudan Sistem Verisi");
+        }
+        draw_text_vcenter(c, tip_str,
+                          Rect{card_live.x + 236.0f, card_live.y + 9.0f, card_live.w - 250.0f, 18.0f},
+                          9.5f, FontWeight::Medium, false, s.hw.hwinfo_connected ? tp.hi : dim, TextAlign::Right);
+
+        struct LiveBox {
+            const char* label;
+            std::string val;
+            bool enabled;
+            bool has_data;
+        };
+        LiveBox lboxes[3] = {
+            {"CPU %", (s.hw.hwinfo_connected && s.hw.has_cpu_usage) ? (std::to_string(s.hw.cpu_usage_pct) + "%") : "--%",
+             s.settings.hw_show_cpu_usage, s.hw.hwinfo_connected && s.hw.has_cpu_usage},
+            {"GPU %", (s.hw.hwinfo_connected && s.hw.has_gpu_usage) ? (std::to_string(s.hw.gpu_usage_pct) + "%") : "--%",
+             s.settings.hw_show_gpu_usage, s.hw.hwinfo_connected && s.hw.has_gpu_usage},
+            {"GPU °C", (s.hw.hwinfo_connected && s.hw.has_gpu_temp) ? (std::to_string(s.hw.gpu_temp_c) + "°C") : "--°C",
+             s.settings.hw_show_gpu_temp, s.hw.hwinfo_connected && s.hw.has_gpu_temp},
+        };
+        const float bgap = 8.0f;
+        const float bw = (card_live.w - 24.0f - bgap * 2.0f) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            Rect lb{card_live.x + 12.0f + static_cast<float>(i) * (bw + bgap), card_live.y + 34.0f, bw, 42.0f};
+            c.fill_rounded_rect(lb, 9.0f, 9.0f, 9.0f, 9.0f, lboxes[i].enabled ? tp.card_alt : tp.input_bg);
+            c.stroke_rounded_rect(lb, 9.0f, 9.0f, 9.0f, 9.0f, lboxes[i].enabled ? tp.border_strong : border, 0.9f);
+            draw_text_vcenter(c, lboxes[i].label, Rect{lb.x + 6.0f, lb.y + 4.0f, lb.w - 12.0f, 13.0f},
+                              8.8f, FontWeight::SemiBold, true, lboxes[i].enabled ? muted : dim, TextAlign::Center);
+            draw_text_vcenter(c, lboxes[i].val, Rect{lb.x + 6.0f, lb.y + 18.0f, lb.w - 12.0f, 19.0f},
+                              13.0f, FontWeight::Bold, true,
+                              lboxes[i].has_data ? white : (lboxes[i].enabled ? muted : dim), TextAlign::Center);
+        }
+
+        const float split_y = detail.y + 96.0f;
+        const float split_h = detail.h - 96.0f;
+        const float left_w = std::round((detail.w - 10.0f) * 0.47f);
+        const float right_w = detail.w - left_w - 10.0f;
+        const float right_x = detail.x + left_w + 10.0f;
+
+        draw_text_vcenter(c, tr_text(lang, "Side Island", "Mini Ada"),
+                          Rect{detail.x + 4.0f, split_y, left_w - 8.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_isl{detail.x, split_y + 18.0f, left_w, split_h - 18.0f};
+        draw_glass_card(c, card_isl, 13.0f, false, false);
+
+        const float irh = card_isl.h * 0.5f;
+        draw_text_vcenter(c, tr_text(lang, "Show on Compact Island", "Küçük Adada Göster"),
+                          Rect{card_isl.x + 12.0f, card_isl.y, card_isl.w - 58.0f, irh},
+                          10.6f, FontWeight::Medium, false, white);
+        Rect r_shw{card_isl.x + card_isl.w - 44.0f, card_isl.y + (irh - 17.0f) * 0.5f, 32.0f, 17.0f};
+        draw_ios_toggle(c, r_shw, s.settings.hw_show_island, tp.toggle_off);
+        add_hit(out_hits, r_shw, HitAction::ToggleHwSetting, 0);
+
+        c.draw_line({card_isl.x + 12.0f, card_isl.y + irh}, {card_isl.x + card_isl.w - 12.0f, card_isl.y + irh}, border, 1.0f);
+
+        draw_text_vcenter(c, tr_text(lang, "Position", "Konum"),
+                          Rect{card_isl.x + 12.0f, card_isl.y + irh, 80.0f, irh},
+                          10.6f, FontWeight::Medium, false, white);
+        const char* pos_lbls[2] = {tr_text(lang, "Left", "Sol"), tr_text(lang, "Right", "Sağ")};
+        const int pos_params[2] = {6, 5};
+        Rect pos_seg{card_isl.x + card_isl.w - 124.0f, card_isl.y + irh + (irh - 26.0f) * 0.5f, 112.0f, 26.0f};
+        draw_segmented_capsule(c, s, pos_seg, pos_lbls, 2, s.settings.hw_on_left ? 0 : 1,
+                               HitAction::ToggleHwSetting, pos_params, 10.0f, out_hits);
+
+        draw_text_vcenter(c, tr_text(lang, "Metrics", "Göstergeler"),
+                          Rect{right_x + 4.0f, split_y, right_w - 8.0f, 15.0f},
+                          10.2f, FontWeight::SemiBold, false, muted);
+        Rect card_met{right_x, split_y + 18.0f, right_w, split_h - 18.0f};
+        draw_glass_card(c, card_met, 13.0f, false, false);
+
+        struct MetRow { const char* en; const char* tr; bool val; int param; };
+        MetRow mrows[3] = {
+            {"CPU Usage (%)", "CPU Kullanımı (%)", s.settings.hw_show_cpu_usage, 1},
+            {"GPU Usage (%)", "GPU Kullanımı (%)", s.settings.hw_show_gpu_usage, 3},
+            {"GPU Temp (°C)", "GPU Sıcaklığı (°C)", s.settings.hw_show_gpu_temp, 4},
+        };
+        const float mrh = card_met.h / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            float ry = card_met.y + static_cast<float>(i) * mrh;
+            if (i > 0) {
+                c.draw_line({card_met.x + 12.0f, ry}, {card_met.x + card_met.w - 12.0f, ry}, border, 1.0f);
+            }
+            draw_text_vcenter(c, tr_text(lang, mrows[i].en, mrows[i].tr),
+                              Rect{card_met.x + 12.0f, ry, card_met.w - 58.0f, mrh},
+                              10.6f, FontWeight::Medium, false, white);
+            Rect rt{card_met.x + card_met.w - 44.0f, ry + (mrh - 17.0f) * 0.5f, 32.0f, 17.0f};
+            draw_ios_toggle(c, rt, mrows[i].val, tp.toggle_off);
+            add_hit(out_hits, rt, HitAction::ToggleHwSetting, mrows[i].param);
+        }
     }
 }
 

@@ -29,12 +29,17 @@
 #include "../../core/ipc.hpp"
 #include "../../core/json.hpp"
 #include "../../core/platform.hpp"
-#include "../../core/sound_gen.hpp"
+#include "../../core/ui_draw.hpp"
+#include "win_audio.hpp"
+#include "win_comp.hpp"
+#include "win_hw.hpp"
+#include "win_smtc.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -59,6 +64,8 @@ constexpr UINT WM_PIKO_REDRAW = WM_APP + 106;
 constexpr UINT WM_PIKO_ANIM = WM_APP + 107;
 constexpr UINT WM_PIKO_TEXT_FOCUS = WM_APP + 108;
 constexpr UINT WM_PIKO_NOTIFY = WM_APP + 109;
+constexpr UINT WM_PIKO_HOTKEYS = WM_APP + 110;
+constexpr UINT WM_PIKO_FRAME = WM_APP + 111;
 constexpr UINT_PTR kAnimTimerId = 1;
 constexpr UINT_PTR kSecondTimerId = 2;
 
@@ -101,15 +108,24 @@ void safe_release(T*& p) {
     }
 }
 
-bool run_hidden_process(
+std::mutex& process_spawn_mutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+bool spawn_hidden_process_with_pipes(
     const std::wstring& exe_path,
     const std::wstring& cmd_line,
-    const std::string& stdin_data,
-    DWORD timeout_ms,
-    std::string& out_stdout,
-    DWORD& out_exit_code) {
-    out_stdout.clear();
-    out_exit_code = 1;
+    PROCESS_INFORMATION& out_pi,
+    HANDLE& out_stdout_read,
+    HANDLE& out_stdin_write) {
+    out_pi = PROCESS_INFORMATION{};
+    out_stdout_read = nullptr;
+    out_stdin_write = nullptr;
+
+    // Serialize pipe creation + CreateProcessW + closing child ends so concurrent spawns
+    // (e.g. startup Gmail sync + long-lived IMAP IDLE watcher) NEVER inherit each other's pipe handles.
+    std::lock_guard<std::mutex> spawn_lock(process_spawn_mutex());
 
     SECURITY_ATTRIBUTES sa {sizeof(sa), nullptr, TRUE};
     HANDLE out_read = nullptr, out_write = nullptr;
@@ -124,30 +140,93 @@ bool run_hidden_process(
     }
     SetHandleInformation(in_write, HANDLE_FLAG_INHERIT, 0);
 
-    STARTUPINFOW si {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
-    si.wShowWindow = SW_HIDE;
-    si.hStdOutput = out_write;
-    si.hStdError = out_write;
-    si.hStdInput = in_read;
+    HANDLE err_nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+
+    STARTUPINFOEXW siex {};
+    siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    siex.StartupInfo.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    siex.StartupInfo.wShowWindow = SW_HIDE;
+    siex.StartupInfo.hStdOutput = out_write;
+    siex.StartupInfo.hStdError = (err_nul != INVALID_HANDLE_VALUE) ? err_nul : out_write;
+    siex.StartupInfo.hStdInput = in_read;
+
+    HANDLE inherit_handles[3] = {in_read, out_write, err_nul};
+    DWORD inherit_count = (err_nul != INVALID_HANDLE_VALUE) ? 3u : 2u;
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<uint8_t> attr_buf(attr_size);
+    bool has_attr_list = false;
+    if (attr_size > 0) {
+        siex.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (InitializeProcThreadAttributeList(siex.lpAttributeList, 1, 0, &attr_size)) {
+            if (UpdateProcThreadAttribute(
+                    siex.lpAttributeList,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherit_handles,
+                    inherit_count * sizeof(HANDLE),
+                    nullptr,
+                    nullptr)) {
+                has_attr_list = true;
+            } else {
+                DeleteProcThreadAttributeList(siex.lpAttributeList);
+                siex.lpAttributeList = nullptr;
+            }
+        } else {
+            siex.lpAttributeList = nullptr;
+        }
+    }
 
     std::wstring mutable_cmd = cmd_line;
-    PROCESS_INFORMATION pi {};
+    DWORD flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    if (!has_attr_list) {
+        siex.StartupInfo.cb = sizeof(STARTUPINFOW);
+    }
+
     BOOL ok = CreateProcessW(
         exe_path.empty() ? nullptr : exe_path.c_str(),
         &mutable_cmd[0],
         nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW,
+        flags,
         nullptr, nullptr,
-        &si, &pi);
+        &siex.StartupInfo,
+        &out_pi);
+
+    if (has_attr_list && siex.lpAttributeList) {
+        DeleteProcThreadAttributeList(siex.lpAttributeList);
+    }
 
     CloseHandle(out_write);
     CloseHandle(in_read);
+    if (err_nul != INVALID_HANDLE_VALUE) CloseHandle(err_nul);
 
     if (!ok) {
         CloseHandle(out_read);
         CloseHandle(in_write);
+        return false;
+    }
+
+    out_stdout_read = out_read;
+    out_stdin_write = in_write;
+    return true;
+}
+
+bool run_hidden_process(
+    const std::wstring& exe_path,
+    const std::wstring& cmd_line,
+    const std::string& stdin_data,
+    DWORD timeout_ms,
+    std::string& out_stdout,
+    DWORD& out_exit_code) {
+    out_stdout.clear();
+    out_exit_code = 1;
+
+    PROCESS_INFORMATION pi {};
+    HANDLE out_read = nullptr;
+    HANDLE in_write = nullptr;
+    if (!spawn_hidden_process_with_pipes(exe_path, cmd_line, pi, out_read, in_write)) {
         return false;
     }
 
@@ -166,8 +245,9 @@ bool run_hidden_process(
         char buf[4096];
         DWORD rd = 0;
         while (ReadFile(out_read, buf, sizeof(buf), &rd, nullptr) && rd > 0) {
-            out_stdout.append(buf, rd);
-            if (out_stdout.size() > 256 * 1024) break;
+            if (out_stdout.size() < 256 * 1024) {
+                out_stdout.append(buf, std::min<size_t>(rd, 256 * 1024 - out_stdout.size()));
+            }
         }
     });
 
@@ -183,26 +263,11 @@ bool run_hidden_process(
     return (w == WAIT_OBJECT_0);
 }
 
-std::vector<std::string> split_tab_cols(const std::string& s) {
-    std::vector<std::string> out;
-    size_t pos = 0;
-    while (true) {
-        size_t t = s.find('\t', pos);
-        if (t == std::string::npos) {
-            out.push_back(sanitize_single_line(s.substr(pos), false));
-            break;
-        }
-        out.push_back(sanitize_single_line(s.substr(pos, t - pos), false));
-        pos = t + 1;
-    }
-    return out;
-}
-
 class D2DCanvas final : public Canvas {
 public:
     D2DCanvas(
         ID2D1Factory* d2d_factory,
-        ID2D1DCRenderTarget* rt,
+        ID2D1RenderTarget* rt,
         IDWriteFactory* dw_factory,
         std::unordered_map<std::string, ID2D1Bitmap*>* icon_cache,
         std::unordered_map<uint64_t, ID2D1Bitmap*>* image_cache,
@@ -549,6 +614,25 @@ public:
         return true;
     }
 
+    void draw_backdrop_bitmap(
+        ID2D1Bitmap* bmp,
+        Rect dst_dip,
+        Rect clip_rect,
+        float tl,
+        float tr,
+        float br,
+        float bl) {
+        if (!bmp || dst_dip.w <= 1.0f || dst_dip.h <= 1.0f || clip_rect.w <= 1.0f || clip_rect.h <= 1.0f) return;
+        save();
+        clip_rounded_rect(clip_rect, tl, tr, br, bl);
+        rt_->DrawBitmap(
+            bmp,
+            D2D1::RectF(dst_dip.x, dst_dip.y, dst_dip.x + dst_dip.w, dst_dip.y + dst_dip.h),
+            1.0f,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        restore();
+    }
+
     void draw_text(
         const std::string& text,
         Rect box,
@@ -712,7 +796,7 @@ private:
     }
 
     ID2D1Factory* d2d_ = nullptr;
-    ID2D1DCRenderTarget* rt_ = nullptr;
+    ID2D1RenderTarget* rt_ = nullptr;
     IDWriteFactory* dw_ = nullptr;
     ID2D1SolidColorBrush* brush_ = nullptr;
     IDWriteInlineObject* ellipsis_sign_ = nullptr;
@@ -890,53 +974,63 @@ public:
         if (len > 0) {
             exe_path_ = wide_to_utf8(std::wstring(buf, len));
         }
-
-        for (int k = static_cast<int>(SoundKind::Done); k <= static_cast<int>(SoundKind::Dizzy); ++k) {
-            sounds_[k] = generate_sound_wav(static_cast<SoundKind>(k));
-        }
     }
 
     ~WinPlatform() override {
+        stop_gmail_idle_watcher();
+        stop_pacing_thread();
         if (anim_active_) {
             timeEndPeriod(1);
             anim_active_ = false;
         }
+        hw_mon_.shutdown();
+        audio_vol_.shutdown();
         cleanup_render_resources();
     }
 
     bool init_graphics_and_window(HINSTANCE hinst, AppController* ctrl) {
         ctrl_ = ctrl;
         ui_thread_id_ = GetCurrentThreadId();
-        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2d_factory_);
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                          nullptr, reinterpret_cast<void**>(&d2d_factory_));
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                             reinterpret_cast<IUnknown**>(&dw_factory_));
         if (!d2d_factory_ || !dw_factory_) return false;
-
-        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-            0, 0, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
-        d2d_factory_->CreateDCRenderTarget(&props, &dc_rt_);
-        if (!dc_rt_) return false;
 
         WNDCLASSEXW wc {};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = WinPlatform::wnd_proc;
         wc.hInstance = hinst;
         wc.lpszClassName = L"PikoIslandWindowClass";
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hCursor = LoadCursorW(nullptr, reinterpret_cast<LPCWSTR>(IDC_ARROW));
         wc.hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(1));
-        if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
         RegisterClassExW(&wc);
 
         hwnd_ = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            win_comp::kWsExNoRedirectionBitmap | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             wc.lpszClassName,
             L"Piko Island",
             WS_POPUP,
             0, 0, 260, 80,
             nullptr, nullptr, hinst, this);
         if (!hwnd_) return false;
+
+        float init_scale = query_window_dpi_scale(hwnd_);
+        dpi_scale_ = init_scale;
+        use_gpu_comp_ = live_comp_.init(hwnd_, d2d_factory_, init_scale);
+        if (!use_gpu_comp_) {
+            // Graceful software fallback if Windows.UI.Composition HostBackdropBrush is unavailable
+            LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
+            ex = (ex & ~static_cast<LONG_PTR>(win_comp::kWsExNoRedirectionBitmap)) | WS_EX_LAYERED;
+            SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex);
+            D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+                D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                0, 0, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
+            d2d_factory_->CreateDCRenderTarget(&props, &dc_rt_);
+            if (!dc_rt_) return false;
+        }
 
         drop_target_ = new PikoDropTarget(ctrl_);
         RegisterDragDrop(hwnd_, drop_target_);
@@ -948,29 +1042,52 @@ public:
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_PIKO_TRAY;
-        nid.hIcon = tray_icon_ ? tray_icon_ : LoadIconW(nullptr, IDI_APPLICATION);
+        nid.hIcon = tray_icon_ ? tray_icon_ : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
         lstrcpynW(nid.szTip, L"Piko Island", 128);
         Shell_NotifyIconW(NIM_ADD, &nid);
         tray_added_ = true;
 
         register_hotkeys();
         SetTimer(hwnd_, kSecondTimerId, 1000, nullptr);
+        start_pacing_thread();
         return true;
     }
 
     void register_hotkeys() {
+        HotkeyBinding defaults[5];
+        apply_hotkeys_ui(defaults);
+    }
+
+    void update_hotkeys(const HotkeyBinding bindings[5]) override {
         if (!hwnd_) return;
-        struct Hk { HotkeyId id; UINT vk; };
-        const Hk defs[5] = {
-            {HotkeyId::ToggleExpand, VK_SPACE},
-            {HotkeyId::ToggleTimer, 'T'},
-            {HotkeyId::ToggleStopwatch, 'S'},
-            {HotkeyId::AskScreen, 'A'},
-            {HotkeyId::ToggleHide, 'I'},
-        };
-        for (const auto& d : defs) {
-            BOOL ok = RegisterHotKey(hwnd_, static_cast<int>(d.id), MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, d.vk);
-            hotkey_ok_[static_cast<int>(d.id)] = (ok != FALSE);
+        if (GetCurrentThreadId() != ui_thread_id_) {
+            {
+                std::lock_guard<std::mutex> lock(hotkeys_mu_);
+                for (int i = 0; i < 5; ++i) pending_hotkeys_[i] = bindings[i];
+            }
+            PostMessageW(hwnd_, WM_PIKO_HOTKEYS, 0, 0);
+            return;
+        }
+        apply_hotkeys_ui(bindings);
+    }
+
+    void apply_hotkeys_ui(const HotkeyBinding bindings[5]) {
+        if (!hwnd_) return;
+        unregister_hotkeys();
+        Settings tmp_s;
+        for (int i = 0; i < 5; ++i) tmp_s.hotkeys[i] = bindings[i];
+        for (int i = 0; i < 5; ++i) {
+            int id = i + 1;
+            HotkeyBinding b = effective_hotkey_binding(tmp_s, id, false);
+            hotkey_bindings_[i] = b;
+            UINT mods = MOD_NOREPEAT;
+            if (b.mods & kModCtrl) mods |= MOD_CONTROL;
+            if (b.mods & kModAlt) mods |= MOD_ALT;
+            if (b.mods & kModShift) mods |= MOD_SHIFT;
+            if (b.mods & kModSuper) mods |= MOD_WIN;
+            UINT vk = static_cast<UINT>(b.vk);
+            BOOL ok = RegisterHotKey(hwnd_, id, mods, vk);
+            hotkey_ok_[id] = (ok != FALSE);
         }
     }
 
@@ -996,10 +1113,14 @@ public:
             timeBeginPeriod(1);
             if (qpc_freq_.QuadPart == 0) QueryPerformanceFrequency(&qpc_freq_);
             QueryPerformanceCounter(&last_qpc_);
-            SetTimer(hwnd_, kAnimTimerId, 8, nullptr);
+            {
+                std::lock_guard<std::mutex> lock(pacing_mu_);
+                pacing_running_.store(true);
+            }
+            pacing_cv_.notify_one();
         } else if (!animating && anim_active_) {
             anim_active_ = false;
-            KillTimer(hwnd_, kAnimTimerId);
+            pacing_running_.store(false);
             timeEndPeriod(1);
         }
     }
@@ -1008,73 +1129,64 @@ public:
     void request_media_control_permission() override {}
 
     void play_sound(SoundKind kind) override {
-        int idx = static_cast<int>(kind);
-        if (idx >= 0 && idx < 8 && !sounds_[idx].empty()) {
-            PlaySoundW(reinterpret_cast<LPCWSTR>(sounds_[idx].data()), nullptr,
-                       SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
-        }
+        (void)kind;
     }
 
     void media_command(
         const std::string& cmd,
         std::function<void(bool ok, std::string err)> cb) override {
-        WORD vk = VK_MEDIA_PLAY_PAUSE;
-        if (cmd == "prev") vk = VK_MEDIA_PREV_TRACK;
-        else if (cmd == "next") vk = VK_MEDIA_NEXT_TRACK;
-        INPUT inputs[2] {};
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].ki.wVk = vk;
-        inputs[1].type = INPUT_KEYBOARD;
-        inputs[1].ki.wVk = vk;
-        inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        UINT sent = SendInput(2, inputs, sizeof(INPUT));
-        if (cb) {
-            cb(sent == 2, sent == 2 ? "" : "SendInput failed.");
-        }
+        std::string cmd_copy = cmd;
+        std::thread([cmd_copy, cb = std::move(cb)]() {
+            WORD vk = VK_MEDIA_PLAY_PAUSE;
+            if (cmd_copy == "prev") {
+                vk = VK_MEDIA_PREV_TRACK;
+            } else if (cmd_copy == "next") {
+                vk = VK_MEDIA_NEXT_TRACK;
+            }
+
+            if (win_smtc::send_command(cmd_copy)) {
+                if (cb) cb(true, "");
+                return;
+            }
+
+            INPUT inputs[2] {};
+            inputs[0].type = INPUT_KEYBOARD;
+            inputs[0].ki.wVk = vk;
+            inputs[1].type = INPUT_KEYBOARD;
+            inputs[1].ki.wVk = vk;
+            inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            UINT sent = SendInput(2, inputs, sizeof(INPUT));
+            if (cb) {
+                cb(sent == 2, sent == 2 ? "" : "Media command failed.");
+            }
+        }).detach();
+    }
+
+    void media_seek(
+        double position_sec,
+        std::function<void(bool ok, std::string err)> cb) override {
+        double target = std::max(0.0, position_sec);
+        std::thread([target, cb = std::move(cb)]() {
+            bool ok = win_smtc::seek_absolute(target);
+            if (cb) cb(ok, ok ? "" : "Player does not support timeline seek.");
+        }).detach();
+    }
+
+    void media_seek_delta(
+        double delta_sec,
+        std::function<void(bool ok, std::string err)> cb) override {
+        std::thread([delta_sec, cb = std::move(cb)]() {
+            bool ok = win_smtc::seek_delta(delta_sec);
+            if (cb) cb(ok, ok ? "" : "Player does not support seek.");
+        }).detach();
     }
 
     void query_media_async(bool, std::function<void(MediaInfo)> cb) override {
         if (media_query_inflight_.exchange(true)) return;
         std::thread([this, cb = std::move(cb)]() {
             MediaInfo res;
-            static const wchar_t* kPsScript =
-                L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
-                L"[Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager,Windows.Media.Control,ContentType=WindowsRuntime]|Out-Null;"
-                L"Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
-                L"$m=([System.WindowsRuntimeSystemExtensions].GetMethods()|?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];"
-                L"function Aw($o,$t){$g=$m.MakeGenericMethod($t).Invoke($null,@($o));$g.Wait(-1)|Out-Null;$g.Result};"
-                L"$sm=Aw([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync())([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]);"
-                L"if($sm){$ss=$sm.GetSessions();$s=$sm.GetCurrentSession();"
-                L"foreach($x in $ss){if($x.GetPlaybackInfo().PlaybackStatus -eq 'Playing'){$s=$x;break}};"
-                L"if($s){$p=$s.GetPlaybackInfo();$mp=Aw($s.TryGetMediaPropertiesAsync())([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties]);"
-                L"$tl=$s.GetTimelineProperties();$pos=if($tl){[math]::Round($tl.Position.TotalSeconds)}else{0};$end=if($tl){[math]::Round($tl.EndTime.TotalSeconds)}else{0};"
-                L"if($mp -and $mp.Title){Write-Output \"$($p.PlaybackStatus)`t$($s.SourceAppUserModelId)`t$($mp.Title)`t$($mp.Artist)`t$pos`t$end\"}}}";
-
-            std::string b64 = encode_ps_utf16le_b64(kPsScript);
-            std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + utf8_to_wide(b64);
-            std::string out;
-            DWORD exit_code = 1;
-            if (run_hidden_process(L"", cmd, "", 4000, out, exit_code) && !out.empty()) {
-                std::string line = sanitize_single_line(out, false);
-                auto cols = split_tab_cols(line);
-                if (cols.size() >= 6 && !cols[2].empty()) {
-                    res.active = true;
-                    res.playing = (cols[0] == "Playing");
-                    std::string app = cols[1];
-                    size_t bang = app.find('!');
-                    if (bang != std::string::npos) app = app.substr(0, bang);
-                    size_t dot = app.rfind('.');
-                    if (dot != std::string::npos && app.substr(dot) == ".exe") app.resize(dot);
-                    res.player = app.empty() ? "Media" : app;
-                    res.title = cols[2];
-                    res.artist = cols[3];
-                    res.elapsed_sec = std::max(0.0, std::atof(cols[4].c_str()));
-                    res.duration_sec = std::max(0.0, std::atof(cols[5].c_str()));
-                }
-            }
-
-            if (!res.active) {
-                poll_spotify_window(res);
+            if (!win_smtc::query_media(res)) {
+                poll_media_window_fallback(res);
             }
             media_query_inflight_.store(false);
             cb(std::move(res));
@@ -1120,6 +1232,8 @@ public:
             }
 
             static const wchar_t* kImapScript =
+                L"$ProgressPreference='SilentlyContinue';"
+                L"[Console]::InputEncoding=[System.Text.Encoding]::UTF8;"
                 L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
                 L"$em=[Console]::In.ReadLine();$pw=[Console]::In.ReadLine();"
                 L"if(-not $em -or -not $pw){exit 67};"
@@ -1129,31 +1243,51 @@ public:
                 L"$ssl.ReadTimeout=12000;$ssl.WriteTimeout=10000;"
                 L"$rd=New-Object System.IO.StreamReader($ssl,[System.Text.Encoding]::UTF8);"
                 L"$wr=New-Object System.IO.StreamWriter($ssl,(New-Object System.Text.UTF8Encoding($false)));$wr.NewLine=\"`r`n\";"
-                L"function Rd($t){$sb=New-Object System.Text.StringBuilder;"
+                L"function ImapRead($t){$sb=New-Object System.Text.StringBuilder;"
                 L"while(($l=$rd.ReadLine()) -ne $null){[void]$sb.AppendLine($l);"
                 L"if($t -eq '*'){if($l -match '^\\* (OK|PREAUTH|BYE|NO|BAD)'){break}}"
                 L"elseif($l -match ('^'+$t+' (OK|NO|BAD)')){break}};$sb.ToString()};"
                 L"function TailIds($s){$ids=@();foreach($ln in ($s -split \"`r?`n\")){"
-                L"if($ln -match '^\\* SEARCH\\s+(.+)$'){$ids+=($Matches[1].Trim() -split '\\s+' | Where-Object {$_ -match '^\\d+$'} | ForEach-Object {[int64]$_})}};"
+                L"if($ln -match '^\\* SEARCH\\s+(.+)$'){$ids+=@($Matches[1].Trim() -split '\\s+' | Where-Object {$_ -match '^\\d+$'} | ForEach-Object {[int64]$_})}};"
                 L"@($ids | Sort-Object -Unique | Select-Object -Last 10)};"
-                L"[void](Rd '*');"
-                L"$wr.WriteLine(('A1 LOGIN \"{0}\" \"{1}\"' -f $em,$pw));$wr.Flush();$r1=Rd 'A1';"
-                L"if($r1 -notmatch '(?m)^A1 OK'){$tc.Close();exit 67};"
-                L"$wr.WriteLine('A2 EXAMINE INBOX');$wr.Flush();$r2=Rd 'A2';"
+                L"function CntSearch($s){$ec=-1;$sc=-1;foreach($ln in ($s -split \"`r?`n\")){"
+                L"$t=$ln.Trim();"
+                L"if($t -match '(?i)^\\* ESEARCH.*\\bCOUNT\\s+(\\d+)'){ $ec=[int]$Matches[1] }"
+                L"elseif($t -match '(?i)^\\* SEARCH(?:\\s+(.*))?$'){ $sc=@($Matches[1] -split '\\s+' | Where-Object {$_ -match '^\\d+$'}).Count }};"
+                L"if($ec -ge 0){$ec}else{$sc}};"
+                L"function QCount($t,$expr,$fb){"
+                L"$wr.WriteLine($t+' UID SEARCH RETURN (COUNT) '+$expr);$wr.Flush();$r=ImapRead $t;"
+                L"if($r -match ('(?m)^'+$t+' OK')){$n=CntSearch $r;if($n -ge 0){return ('* ESEARCH (TAG '+$t+') UID COUNT '+$n+\"`r`n\")}};"
+                L"$t2=$t+'B';$wr.WriteLine($t2+' UID SEARCH '+$expr);$wr.Flush();$r2=ImapRead $t2;"
+                L"if($r2 -match ('(?m)^'+$t2+' OK')){$n=CntSearch $r2;if($n -ge 0){return ('* ESEARCH (TAG '+$t+') UID COUNT '+$n+\"`r`n\")}};"
+                L"if($fb){$t3=$t+'C';$wr.WriteLine($t3+' UID SEARCH '+$fb);$wr.Flush();$r3=ImapRead $t3;"
+                L"if($r3 -match ('(?m)^'+$t3+' OK')){$n=CntSearch $r3;if($n -ge 0){return ('* ESEARCH (TAG '+$t+') UID COUNT '+$n+\"`r`n\")}}};"
+                L"return $r};"
+                L"[void](ImapRead '*');$wr.WriteLine(('A1 LOGIN \"{0}\" \"{1}\"' -f $em,$pw));$wr.Flush();$r1=ImapRead 'A1';"
+                L"if(-not ($r1 -and ($r1 -match '(?m)^A1 OK'))){$tc.Close();exit 67};"
+                L"$wr.WriteLine('A2 EXAMINE INBOX');$wr.Flush();$r2=ImapRead 'A2';"
+                L"if(-not ($r2 -and ($r2 -match '(?m)^A2 OK'))){$wr.WriteLine('A2B SELECT INBOX');$wr.Flush();$r2=ImapRead 'A2B'};"
                 L"$ex=0;if($r2 -match '(?i)\\* (\\d+) EXISTS'){$ex=[int]$Matches[1]};"
-                L"$wr.WriteLine('A3 UID SEARCH RETURN (COUNT) X-GM-RAW \"in:inbox category:primary is:unread\"');$wr.Flush();$r3=Rd 'A3';"
-                L"$wr.WriteLine('A4 UID SEARCH RETURN (COUNT) X-GM-RAW \"in:inbox category:primary newer_than:1d is:unread\"');$wr.Flush();$r4=Rd 'A4';"
-                L"$wr.WriteLine('A5 UID SEARCH RETURN (COUNT) X-GM-RAW \"in:inbox is:starred\"');$wr.Flush();$r5=Rd 'A5';"
+                L"$today=(Get-Date).ToString('dd-MMM-yyyy',[System.Globalization.CultureInfo]::InvariantCulture);"
+                L"$r3=QCount 'A3' 'X-GM-RAW \"in:inbox category:primary is:unread\"' 'UNSEEN';"
+                L"if((CntSearch $r3) -lt 0){$wr.WriteLine('A3D STATUS INBOX (UNSEEN)');$wr.Flush();$r3s=ImapRead 'A3D';"
+                L"if($r3s -match '(?i)UNSEEN\\s+(\\d+)'){$r3='* ESEARCH (TAG A3) UID COUNT '+$Matches[1]+\"`r`n\"}else{$r3=$r3+\"`n\"+$r2+\"`n\"+$r3s}};"
+                L"$r4=QCount 'A4' 'X-GM-RAW \"in:inbox category:primary newer_than:1d is:unread\"' (\"UNSEEN SINCE $today\");"
+                L"$r5=QCount 'A5' 'X-GM-RAW \"in:inbox is:starred\"' 'FLAGGED';"
                 L"$r6='';"
                 L"if($ex -gt 0){"
-                L"$wr.WriteLine('A6A UID SEARCH X-GM-RAW \"in:inbox category:primary newer_than:90d\"');$wr.Flush();$u=TailIds (Rd 'A6A');"
-                L"if($u.Count -lt 10){$wr.WriteLine('A6B UID SEARCH X-GM-RAW \"in:inbox category:primary\"');$wr.Flush();$u2=TailIds (Rd 'A6B');if($u2.Count -gt $u.Count){$u=$u2}};"
+                L"$wr.WriteLine('A6A UID SEARCH X-GM-RAW \"in:inbox category:primary newer_than:90d\"');$wr.Flush();$u=TailIds (ImapRead 'A6A');"
+                L"if($u.Count -lt 10){$wr.WriteLine('A6B UID SEARCH X-GM-RAW \"in:inbox category:primary\"');$wr.Flush();$u2=TailIds (ImapRead 'A6B');if($u2.Count -gt $u.Count){$u=$u2}};"
+                L"if($u.Count -eq 0){$wr.WriteLine('A6C UID SEARCH ALL');$wr.Flush();$u=TailIds (ImapRead 'A6C')};"
                 L"if($u.Count -gt 0){$us=($u -join ',');"
                 L"$wr.WriteLine(\"A6F UID FETCH ${us} (UID FLAGS X-GM-THRID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])\");"
-                L"$wr.Flush();$r6=Rd 'A6F'}};"
+                L"$wr.Flush();$r6=ImapRead 'A6F'}else{"
+                L"$st=[Math]::Max(1,$ex-9);"
+                L"$wr.WriteLine(\"A6S FETCH ${st}:${ex} (UID FLAGS X-GM-THRID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])\");"
+                L"$wr.Flush();$r6=ImapRead 'A6S'}};"
                 L"try{$wr.WriteLine('A9 LOGOUT');$wr.Flush()}catch{};"
                 L"$tc.Close();"
-                L"Write-Output ($r3+\"---PIKO_SPLIT---`n\"+$r4+\"---PIKO_SPLIT---`n\"+$r5+\"---PIKO_SPLIT---`n\"+$r6)";
+                L"Write-Output (\"`n\"+$r3+\"---PIKO_SPLIT---`n\"+$r4+\"---PIKO_SPLIT---`n\"+$r5+\"---PIKO_SPLIT---`n\"+$r6)";
 
             std::string stdin_creds = escape_imap_quoted(clean_email) + "\n" + escape_imap_quoted(clean_pass) + "\n";
             std::string b64 = encode_ps_utf16le_b64(kImapScript);
@@ -1194,7 +1328,27 @@ public:
             int tod = parse_imap_search_count(sections[1]);
             int strd = parse_imap_search_count(sections[2]);
             if (unrd < 0) {
-                res.error = "Gmail search failed (check IMAP settings).";
+                std::string diag;
+                std::istringstream dss(sections[0]);
+                std::string dl;
+                std::string first_non_empty;
+                while (std::getline(dss, dl)) {
+                    while (!dl.empty() && (dl.back() == '\r' || dl.back() == ' ' || dl.back() == '\t')) dl.pop_back();
+                    size_t lead = 0;
+                    while (lead < dl.size() && (dl[lead] == ' ' || dl[lead] == '\t')) ++lead;
+                    if (lead > 0) dl.erase(0, lead);
+                    if (dl.empty()) continue;
+                    if (first_non_empty.empty()) first_non_empty = dl;
+                    if (dl.find(" NO ") != std::string::npos ||
+                        dl.find(" BAD ") != std::string::npos ||
+                        dl.find("ALERT") != std::string::npos) {
+                        diag = dl;
+                        break;
+                    }
+                }
+                if (diag.empty()) diag = first_non_empty;
+                if (diag.size() > 100) diag.resize(100);
+                res.error = diag.empty() ? "Gmail search failed (check IMAP settings)." : ("Gmail IMAP: " + diag);
                 cb(std::move(res));
                 return;
             }
@@ -1204,6 +1358,276 @@ public:
             res.starred_count = std::max(0, strd);
             res.recent = parse_imap_fetch_messages(sections[3], 10);
             cb(std::move(res));
+        }).detach();
+    }
+
+    void send_gmail_attachment_async(
+        const std::string& from_email,
+        const std::string& app_password,
+        const std::string& to_email,
+        const std::string& subject,
+        const std::string& body,
+        const std::string& file_path,
+        std::function<void(bool ok, std::string err)> cb) override {
+        std::thread([from_email, app_password, to_email, subject, body, file_path, cb = std::move(cb)]() {
+            std::string clean_from = sanitize_single_line(from_email, false);
+            std::string clean_pass = sanitize_single_line(app_password, true);
+            std::string clean_to = sanitize_single_line(to_email, true);
+            std::string clean_subj = sanitize_single_line(subject, false);
+            std::string clean_body = sanitize_single_line(body, false);
+            if (clean_from.empty() || clean_pass.empty() || clean_to.empty() || file_path.empty()) {
+                if (cb) cb(false, "Missing email details or file.");
+                return;
+            }
+            static const wchar_t* kSmtpScript =
+                L"$ProgressPreference='SilentlyContinue';"
+                L"[Console]::InputEncoding=[System.Text.Encoding]::UTF8;"
+                L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+                L"$from=[Console]::In.ReadLine();"
+                L"$pass=[Console]::In.ReadLine();"
+                L"$to=[Console]::In.ReadLine();"
+                L"$subj=[Console]::In.ReadLine();"
+                L"$bdy=[Console]::In.ReadLine();"
+                L"$fpath=[Console]::In.ReadLine();"
+                L"if(-not $from -or -not $pass -or -not $to -or -not $fpath){Write-Output 'Missing parameters';exit 1};"
+                L"if(-not (Test-Path -LiteralPath $fpath)){Write-Output 'File not found';exit 1};"
+                L"try{"
+                L"$msg=New-Object System.Net.Mail.MailMessage;"
+                L"$msg.From=$from;$msg.To.Add($to);$msg.Subject=$subj;$msg.Body=$bdy;"
+                L"$att=New-Object System.Net.Mail.Attachment($fpath);"
+                L"$msg.Attachments.Add($att);"
+                L"$smtp=New-Object System.Net.Mail.SmtpClient('smtp.gmail.com',587);"
+                L"$smtp.EnableSsl=$true;"
+                L"$smtp.Timeout=30000;"
+                L"$smtp.Credentials=New-Object System.Net.NetworkCredential($from,$pass);"
+                L"$smtp.Send($msg);"
+                L"$att.Dispose();$msg.Dispose();$smtp.Dispose();"
+                L"exit 0"
+                L"}catch{Write-Output $_.Exception.Message;exit 1}";
+
+            std::string stdin_data = clean_from + "\n" + clean_pass + "\n" + clean_to + "\n" +
+                                     clean_subj + "\n" + clean_body + "\n" + file_path + "\n";
+            std::string b64 = encode_ps_utf16le_b64(kSmtpScript);
+            std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + utf8_to_wide(b64);
+            std::string out;
+            DWORD exit_code = 1;
+            bool ok = run_hidden_process(L"", cmd, stdin_data, 35000, out, exit_code) && exit_code == 0;
+            if (cb) cb(ok, ok ? "" : sanitize_single_line(out, false));
+        }).detach();
+    }
+
+    void start_gmail_idle_watcher(
+        const std::string& email,
+        const std::string& app_password,
+        std::function<void(std::string raw_fetch)> on_new_mail) override {
+        stop_gmail_idle_watcher();
+        std::string clean_email = sanitize_single_line(email, false);
+        std::string clean_pass = sanitize_single_line(app_password, true);
+        if (clean_email.empty() || clean_pass.empty() || !on_new_mail) return;
+
+        uint64_t my_gen = gmail_idle_gen_.fetch_add(1) + 1;
+        std::thread([this, my_gen, clean_email, clean_pass, on_new_mail = std::move(on_new_mail)]() {
+            static const wchar_t* kIdleScript =
+                L"$ProgressPreference='SilentlyContinue';"
+                L"[Console]::InputEncoding=[System.Text.Encoding]::UTF8;"
+                L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+                L"$em=[Console]::In.ReadLine();$pw=[Console]::In.ReadLine();"
+                L"if(-not $em -or -not $pw){exit 67};"
+                L"$tc=New-Object System.Net.Sockets.TcpClient('imap.gmail.com',993);"
+                L"$ssl=New-Object System.Net.Security.SslStream($tc.GetStream(),$false);"
+                L"$ssl.AuthenticateAsClient('imap.gmail.com');"
+                L"$ssl.ReadTimeout=15000;$ssl.WriteTimeout=10000;"
+                L"$rd=New-Object System.IO.StreamReader($ssl,[System.Text.Encoding]::UTF8);"
+                L"$wr=New-Object System.IO.StreamWriter($ssl,(New-Object System.Text.UTF8Encoding($false)));$wr.NewLine=\"`r`n\";"
+                L"function ImapIdleRead($t){$sb=New-Object System.Text.StringBuilder;"
+                L"while(($l=$rd.ReadLine()) -ne $null){[void]$sb.AppendLine($l);"
+                L"if($t -eq '*'){if($l -match '^\\* (OK|PREAUTH|BYE|NO|BAD)'){break}}"
+                L"elseif($l -match ('^'+$t+' (OK|NO|BAD)')){break}};$sb.ToString()};"
+                L"[void](ImapIdleRead '*');$wr.WriteLine(('A1 LOGIN \"{0}\" \"{1}\"' -f $em,$pw));$wr.Flush();$r1=ImapIdleRead 'A1';"
+                L"if(-not ($r1 -and ($r1 -match '(?m)^A1 OK'))){$tc.Close();exit 67};"
+                L"$wr.WriteLine('A2 SELECT INBOX');$wr.Flush();$r2=ImapIdleRead 'A2';"
+                L"$lastEx=0;if($r2 -and ($r2 -match '(?i)\\* (\\d+) EXISTS')){$lastEx=[int]$Matches[1]};"
+                L"$tag=3;"
+                L"while($true){"
+                L"$t='A'+$tag;$tag++;"
+                L"$ssl.ReadTimeout=15000;$wr.WriteLine($t+' IDLE');$wr.Flush();"
+                L"$idleReady=$false;$prePush=$false;$fetchSeq=0;"
+                L"while($true){"
+                L"$ack=$rd.ReadLine();"
+                L"if($ack -eq $null){break};"
+                L"if($ack -match '^\\+'){$idleReady=$true;break};"
+                L"if($ack -match '(?i)^\\* (\\d+) EXISTS'){$n=[int]$Matches[1];if($n -gt $lastEx){$lastEx=$n;$fetchSeq=$n;$prePush=$true}else{$lastEx=$n}};"
+                L"if($ack -match ('^'+$t+' (OK|NO|BAD)')){break};"
+                L"};"
+                L"if(-not $idleReady){break};"
+                L"$ssl.ReadTimeout=240000;"
+                L"$gotPush=$prePush;"
+                L"if(-not $gotPush){"
+                L"try{"
+                L"while($true){"
+                L"$ln=$rd.ReadLine();"
+                L"if($ln -eq $null){throw 'EOF'};"
+                L"if($ln -match '(?i)^\\* (\\d+) EXISTS'){"
+                L"$n=[int]$Matches[1];if($n -gt $lastEx){$lastEx=$n;$fetchSeq=$n;$gotPush=$true;break}"
+                L"else{$lastEx=$n}}"
+                L"elseif($ln -match '(?i)^\\* (\\d+) RECENT'){$rc=[int]$Matches[1];if($rc -gt 0){$fetchSeq=$lastEx;$gotPush=$true;break}}"
+                L"elseif($ln -match '(?i)^\\* BYE'){throw 'BYE'}"
+                L"}}catch{if($_.Exception.InnerException -isnot [System.Net.Sockets.SocketException]){if($_.Exception.Message -eq 'EOF' -or $_.Exception.Message -eq 'BYE'){break}}}"
+                L"};"
+                L"$doneResp='';try{$ssl.ReadTimeout=10000;$wr.WriteLine('DONE');$wr.Flush();$doneResp=ImapIdleRead $t}catch{break};"
+                L"if($doneResp -and ($doneResp -match '(?i)\\* (\\d+) EXISTS')){$dn=[int]$Matches[1];if($dn -gt $lastEx){$lastEx=$dn;$fetchSeq=$dn;$gotPush=$true}};"
+                L"if($gotPush){"
+                L"$fres='';"
+                L"if($fetchSeq -gt 0){"
+                L"try{"
+                L"$ft='A'+$tag;$tag++;"
+                L"$ssl.ReadTimeout=10000;"
+                L"$wr.WriteLine($ft+' FETCH '+$fetchSeq+' (UID FLAGS X-GM-THRID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])');"
+                L"$wr.Flush();$fres=ImapIdleRead $ft;"
+                L"}catch{}"
+                L"};"
+                L"[Console]::WriteLine('PIKO_IDLE_BEGIN');"
+                L"if($fres){[Console]::Write($fres);if(-not $fres.EndsWith(\"`n\")){[Console]::WriteLine('')}};"
+                L"[Console]::WriteLine('PIKO_IDLE_END');"
+                L"[Console]::Out.Flush();"
+                L"}"
+                L"};"
+                L"try{$tc.Close()}catch{}";
+
+            std::string stdin_creds = escape_imap_quoted(clean_email) + "\n" + escape_imap_quoted(clean_pass) + "\n";
+            std::string b64 = encode_ps_utf16le_b64(kIdleScript);
+            std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + utf8_to_wide(b64);
+
+            while (gmail_idle_gen_.load() == my_gen) {
+                PROCESS_INFORMATION pi {};
+                HANDLE out_read = nullptr;
+                HANDLE in_write = nullptr;
+                bool ok = spawn_hidden_process_with_pipes(L"", cmd, pi, out_read, in_write);
+
+                if (ok) {
+                    {
+                        std::lock_guard<std::mutex> lock(gmail_idle_mu_);
+                        if (gmail_idle_gen_.load() == my_gen) {
+                            gmail_idle_proc_ = pi.hProcess;
+                        } else {
+                            TerminateProcess(pi.hProcess, 0);
+                        }
+                    }
+                    DWORD written = 0;
+                    WriteFile(in_write, stdin_creds.data(), static_cast<DWORD>(stdin_creds.size()), &written, nullptr);
+                    CloseHandle(in_write);
+
+                    std::string line_buf;
+                    std::string fetch_payload;
+                    bool capturing_fetch = false;
+                    char buf[512];
+                    DWORD rd = 0;
+                    while (gmail_idle_gen_.load() == my_gen && ReadFile(out_read, buf, sizeof(buf), &rd, nullptr) && rd > 0) {
+                        line_buf.append(buf, rd);
+                        size_t nl = 0;
+                        while ((nl = line_buf.find('\n')) != std::string::npos) {
+                            std::string ln = line_buf.substr(0, nl);
+                            line_buf.erase(0, nl + 1);
+                            if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+                            if (ln == "PIKO_IDLE_BEGIN") {
+                                capturing_fetch = true;
+                                fetch_payload.clear();
+                            } else if (ln == "PIKO_IDLE_END") {
+                                capturing_fetch = false;
+                                if (gmail_idle_gen_.load() == my_gen) {
+                                    on_new_mail(fetch_payload);
+                                }
+                                fetch_payload.clear();
+                            } else if (capturing_fetch) {
+                                fetch_payload += ln;
+                                fetch_payload.push_back('\n');
+                            }
+                        }
+                    }
+                    WaitForSingleObject(pi.hProcess, 1500);
+                    DWORD code = 0;
+                    GetExitCodeProcess(pi.hProcess, &code);
+                    {
+                        std::lock_guard<std::mutex> lock(gmail_idle_mu_);
+                        if (gmail_idle_proc_ == pi.hProcess) gmail_idle_proc_ = nullptr;
+                    }
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(out_read);
+                    if (code == 67) break; // Auth failure: don't spin reconnect
+                }
+
+                for (int w = 0; w < 25 && gmail_idle_gen_.load() == my_gen; ++w) {
+                    Sleep(200);
+                }
+            }
+        }).detach();
+    }
+
+    void stop_gmail_idle_watcher() override {
+        gmail_idle_gen_.fetch_add(1);
+        std::lock_guard<std::mutex> lock(gmail_idle_mu_);
+        if (gmail_idle_proc_) {
+            TerminateProcess(gmail_idle_proc_, 0);
+            gmail_idle_proc_ = nullptr;
+        }
+    }
+
+    void upload_temp_file_async(
+        const std::string& file_path,
+        std::function<void(bool ok, std::string url, std::string err)> cb) override {
+        std::thread([file_path, cb = std::move(cb)]() {
+            std::error_code ec;
+            auto fsz = fs::file_size(fs::u8path(file_path), ec);
+            if (ec) {
+                if (cb) cb(false, "", "File not accessible.");
+                return;
+            }
+            if (fsz > 200ULL * 1024ULL * 1024ULL) {
+                if (cb) cb(false, "", "File exceeds 200 MB internet QR limit.");
+                return;
+            }
+
+            std::wstring wpath = utf8_to_wide(file_path);
+            // Primary: Litterbox (1h temporary direct HTTPS URL, no API key)
+            {
+                std::wstring cmd = L"curl.exe -sS -m 45 -F \"reqtype=fileupload\" -F \"time=1h\" -F \"fileToUpload=@\\\"" +
+                                   wpath + L"\\\"\" https://litterbox.catbox.moe/resources/internals/api.php";
+                std::string out;
+                DWORD code = 1;
+                if (run_hidden_process(L"", cmd, "", 50000, out, code) && code == 0) {
+                    std::string u = sanitize_single_line(out, true);
+                    if (u.rfind("https://", 0) == 0 && u.size() > 12) {
+                        if (cb) cb(true, u, "");
+                        return;
+                    }
+                }
+            }
+
+            // Fallback: tmpfiles.org (60 min expiry, rewrite to direct /dl/ download URL)
+            {
+                std::wstring cmd = L"curl.exe -sS -m 45 -F \"file=@\\\"" +
+                                   wpath + L"\\\"\" https://tmpfiles.org/api/v1/upload";
+                std::string out;
+                DWORD code = 1;
+                if (run_hidden_process(L"", cmd, "", 50000, out, code) && code == 0) {
+                    Json j;
+                    if (Json::parse(out, j) && j.is_object()) {
+                        std::string u = j.get("data").get("url").as_string_or("");
+                        if (!u.empty()) {
+                            if (u.rfind("http://", 0) == 0) u.replace(0, 7, "https://");
+                            size_t host_pos = u.find("tmpfiles.org/");
+                            if (host_pos != std::string::npos && u.find("tmpfiles.org/dl/") == std::string::npos) {
+                                u.insert(host_pos + 13, "dl/");
+                            }
+                            if (cb) cb(true, u, "");
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (cb) cb(false, "", "Temporary upload failed. Check internet connection.");
         }).detach();
     }
 
@@ -1299,6 +1723,28 @@ public:
                 cb(true, p, n);
             } else {
                 cb(false, "", "");
+            }
+        }).detach();
+    }
+
+    void pick_file_async(std::function<void(bool ok, std::string path)> cb) override {
+        HWND owner = hwnd_;
+        std::thread([this, owner, cb = std::move(cb)]() {
+            picking_file_.store(true);
+            wchar_t buf[MAX_PATH] {};
+            OPENFILENAMEW ofn {};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = owner;
+            ofn.lpstrFilter = L"All Files (*.*)\0*.*\0";
+            ofn.lpstrFile = buf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            BOOL ok = GetOpenFileNameW(&ofn);
+            picking_file_.store(false);
+            if (ok) {
+                cb(true, wide_to_utf8(buf));
+            } else {
+                cb(false, "");
             }
         }).detach();
     }
@@ -1484,18 +1930,12 @@ public:
             return;
         }
         if (hidden) {
+            backdrop_has_panel_ = false;
+            if (use_gpu_comp_) live_comp_.set_backdrop_hidden();
             ShowWindow(hwnd_, SW_HIDE);
             return;
         }
-        UINT dpi = 96;
-        if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
-            using GetDpiFn = UINT(WINAPI*)(HWND);
-            if (auto fn = reinterpret_cast<GetDpiFn>(GetProcAddress(u32, "GetDpiForWindow"))) {
-                UINT d = fn(hwnd_);
-                if (d > 0) dpi = d;
-            }
-        }
-        float scale = static_cast<float>(dpi) / 96.0f;
+        float scale = query_window_dpi_scale(hwnd_);
         dpi_scale_ = scale;
 
         logical_w_ = env_w + shadow_pad * 2.0f;
@@ -1507,12 +1947,104 @@ public:
         int x = (scr_w - px_w) / 2;
         int y = static_cast<int>(std::round((top_offset - shadow_pad * 0.25f) * scale));
 
+        bool was_vis = (IsWindowVisible(hwnd_) != FALSE);
+
+        active_shadow_pad_ = shadow_pad;
+        flat_top_ = (top_offset <= 0.1f);
         active_pill_x_ = (logical_w_ - pill_w) * 0.5f;
         active_pill_y_ = (pill_h <= 10.0f) ? 2.0f : (shadow_pad * 0.25f);
         active_pill_w_ = pill_w;
         active_pill_h_ = pill_h;
 
-        bool was_vis = (IsWindowVisible(hwnd_) != FALSE);
+        if (use_gpu_comp_) {
+            bool need_pos = (!was_vis || x != win_x_ || y != win_y_ || px_w != win_px_w_ || px_h != win_px_h_);
+            win_x_ = x;
+            win_y_ = y;
+            win_px_w_ = px_w;
+            win_px_h_ = px_h;
+            if (was_vis && need_pos) {
+                SetWindowPos(hwnd_, HWND_TOPMOST, x, y, px_w, px_h, SWP_NOACTIVATE | SWP_NOREDRAW);
+            }
+            render_layered();
+            if (!was_vis) {
+                SetWindowPos(hwnd_, HWND_TOPMOST, x, y, px_w, px_h,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+            }
+            return;
+        }
+
+        RECT prev_pill_scr {
+            win_x_ + static_cast<int>(std::floor(active_pill_x_ * scale)) - 6,
+            win_y_ + static_cast<int>(std::floor(active_pill_y_ * scale)) - 2,
+            win_x_ + static_cast<int>(std::ceil((active_pill_x_ + active_pill_w_) * scale)) + 6,
+            win_y_ + static_cast<int>(std::ceil((active_pill_y_ + active_pill_h_) * scale)) + 8
+        };
+
+        ShellVisuals sv_now = ctrl_->shell_visuals();
+        bool cur_panel = (sv_now.mode == IslandMode::Expanded ||
+                          sv_now.mode == IslandMode::DropTarget ||
+                          sv_now.mode == IslandMode::MailAlert ||
+                          sv_now.mode == IslandMode::QuickMenu);
+        bool prev_has_panel = backdrop_has_panel_;
+        ULONGLONG now_ms = GetTickCount64();
+        if (!cur_panel && prev_has_panel) {
+            backdrop_panel_exit_ms_ = now_ms;
+        }
+        backdrop_has_panel_ = cur_panel;
+
+        int vx0 = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy0 = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (vw <= 0) { vx0 = 0; vw = scr_w; }
+        if (vh <= 0) { vy0 = 0; vh = GetSystemMetrics(SM_CYSCREEN); }
+        int vx1 = vx0 + vw;
+        int vy1 = vy0 + vh;
+
+        int cl_x = std::max(vx0, x);
+        int cl_y = std::max(vy0, y);
+        int cl_r = std::min(vx1, x + px_w);
+        int cl_b = std::min(vy1, y + px_h);
+
+        HWND fg = GetForegroundWindow();
+        bool covered = (backdrop_bmp_ != nullptr &&
+                        cl_x >= backdrop_px_x_ &&
+                        cl_y >= backdrop_px_y_ &&
+                        cl_r <= (backdrop_px_x_ + backdrop_px_w_) &&
+                        cl_b <= (backdrop_px_y_ + backdrop_px_h_));
+        bool fg_changed = (!cur_panel && was_vis && !prev_has_panel &&
+                           fg != hwnd_ && fg != last_fg_hwnd_ &&
+                           (now_ms - backdrop_panel_exit_ms_) > 450ULL &&
+                           (now_ms - last_backdrop_cap_ms_) > 250ULL);
+        bool need_cap = (sv_now.mode != IslandMode::Hidden && sv_now.mode != IslandMode::Tucked) &&
+                        (!backdrop_bmp_ || !was_vis || (cur_panel && !prev_has_panel) ||
+                         (!cur_panel && (!covered || fg_changed)));
+
+        if (need_cap) {
+            int env_pad = std::max(24, static_cast<int>(std::ceil(48.0f * scale)));
+            int base_w = cur_panel
+                             ? std::max(px_w + env_pad * 2, static_cast<int>(std::ceil(1400.0f * scale)))
+                             : std::max(px_w + env_pad * 2, static_cast<int>(std::ceil(380.0f * scale)));
+            int base_h = cur_panel
+                             ? std::max(px_h + env_pad * 2, static_cast<int>(std::ceil(720.0f * scale)))
+                             : std::max(px_h + env_pad * 2, static_cast<int>(std::ceil(140.0f * scale)));
+            int want_l = std::max(vx0, x + (px_w - base_w) / 2);
+            int want_t = std::max(vy0, y - env_pad);
+            int want_r = std::min(vx1, want_l + base_w);
+            int want_b = std::min(vy1, want_t + base_h);
+            if (want_r > want_l && want_b > want_t) {
+                pending_cap_x_ = want_l;
+                pending_cap_y_ = want_t;
+                pending_cap_w_ = want_r - want_l;
+                pending_cap_h_ = want_b - want_t;
+                pending_mask_valid_ = (was_vis && !prev_has_panel);
+                pending_mask_rect_ = prev_pill_scr;
+                backdrop_dirty_ = true;
+                last_fg_hwnd_ = fg;
+                last_backdrop_cap_ms_ = now_ms;
+            }
+        }
+
         bool need_pos = (!was_vis || x != win_x_ || y != win_y_ || px_w != dib_w_ || px_h != dib_h_);
         win_x_ = x;
         win_y_ = y;
@@ -1578,6 +2110,22 @@ public:
         return (idx >= 1 && idx <= 5) ? hotkey_ok_[idx] : false;
     }
 
+    bool poll_hwinfo_stats(HardwareStats& out) override {
+        return hw_mon_.poll(out);
+    }
+
+    bool get_system_volume(float& out_level, bool& out_muted) override {
+        return audio_vol_.get_volume(out_level, out_muted);
+    }
+
+    void set_system_volume(float level) override {
+        audio_vol_.set_volume(level);
+    }
+
+    void set_system_mute(bool muted) override {
+        audio_vol_.set_mute(muted);
+    }
+
     HWND hwnd() const { return hwnd_; }
 
 private:
@@ -1622,19 +2170,41 @@ private:
             case WM_PIKO_NOTIFY:
                 show_pending_balloon();
                 return 0;
-            case WM_TIMER:
-                if (wp == kAnimTimerId && ctrl_) {
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_PAINT: {
+                PAINTSTRUCT ps {};
+                BeginPaint(hwnd, &ps);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            case WM_PIKO_HOTKEYS: {
+                HotkeyBinding hb[5];
+                {
+                    std::lock_guard<std::mutex> lock(hotkeys_mu_);
+                    for (int i = 0; i < 5; ++i) hb[i] = pending_hotkeys_[i];
+                }
+                apply_hotkeys_ui(hb);
+                return 0;
+            }
+            case WM_PIKO_FRAME: {
+                frame_posted_.store(false, std::memory_order_release);
+                if (anim_active_ && ctrl_) {
                     LARGE_INTEGER now {};
                     QueryPerformanceCounter(&now);
                     double dt = (qpc_freq_.QuadPart > 0)
                                     ? static_cast<double>(now.QuadPart - last_qpc_.QuadPart) /
                                           static_cast<double>(qpc_freq_.QuadPart)
-                                    : (1.0 / 60.0);
+                                    : (1.0 / 120.0);
                     last_qpc_ = now;
                     if (!ctrl_->on_tick(dt)) {
                         set_animating(false);
                     }
-                } else if (wp == kSecondTimerId && ctrl_) {
+                }
+                return 0;
+            }
+            case WM_TIMER:
+                if (wp == kSecondTimerId && ctrl_) {
                     ctrl_->on_second_tick();
                     if (IsWindowVisible(hwnd) && !picking_file_.load() && GetCapture() != hwnd) {
                         POINT cp {};
@@ -1654,7 +2224,7 @@ private:
                 }
                 return 0;
             case WM_HOTKEY:
-                if (ctrl_ && wp >= 1 && wp <= 5) {
+                if (ctrl_ && !ctrl_->is_recording_hotkey() && wp >= 1 && wp <= 5) {
                     ctrl_->on_hotkey(static_cast<HotkeyId>(wp));
                 }
                 return 0;
@@ -1730,13 +2300,32 @@ private:
                 return 0;
             case WM_CHAR:
                 if (ctrl_) {
+                    if (ctrl_->is_recording_hotkey()) return 0;
                     wchar_t wc = static_cast<wchar_t>(wp);
                     if (wc >= 0x20 && wc != 0x7F) {
                         ctrl_->on_key_char(wide_to_utf8(std::wstring(1, wc)));
                     }
                 }
                 return 0;
+            case WM_SYSKEYDOWN:
             case WM_KEYDOWN:
+                if (ctrl_ && ctrl_->is_recording_hotkey()) {
+                    if (wp == VK_ESCAPE) {
+                        ctrl_->on_key_special(3, false);
+                    } else if (wp != VK_CONTROL && wp != VK_MENU && wp != VK_SHIFT &&
+                               wp != VK_LWIN && wp != VK_RWIN && wp != VK_LCONTROL &&
+                               wp != VK_RCONTROL && wp != VK_LMENU && wp != VK_RMENU &&
+                               wp != VK_LSHIFT && wp != VK_RSHIFT) {
+                        uint32_t mods = 0;
+                        if (GetKeyState(VK_CONTROL) & 0x8000) mods |= kModCtrl;
+                        if (GetKeyState(VK_MENU) & 0x8000) mods |= kModAlt;
+                        if (GetKeyState(VK_SHIFT) & 0x8000) mods |= kModShift;
+                        if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) mods |= kModSuper;
+                        ctrl_->on_hotkey_record_key(mods, static_cast<uint32_t>(wp));
+                    }
+                    return 0;
+                }
+                if (msg == WM_SYSKEYDOWN) return DefWindowProcW(hwnd, msg, wp, lp);
                 if (ctrl_) {
                     bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     if (wp == VK_BACK) ctrl_->on_key_special(1, ctrl_down);
@@ -1773,6 +2362,8 @@ private:
                 DestroyWindow(hwnd);
                 return 0;
             case WM_DESTROY:
+                stop_gmail_idle_watcher();
+                stop_pacing_thread();
                 KillTimer(hwnd, kAnimTimerId);
                 KillTimer(hwnd, kSecondTimerId);
                 if (anim_active_) {
@@ -1825,45 +2416,223 @@ private:
         DestroyMenu(menu);
     }
 
-    void poll_spotify_window(MediaInfo& out) {
+    static std::string ascii_lower(std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    }
+
+    static bool ends_with_str(const std::string& s, const std::string& suffix) {
+        return s.size() >= suffix.size() &&
+               s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+    }
+
+    static std::string strip_badge_prefix(std::string s) {
+        if (s.size() >= 4 && s[0] == '(') {
+            size_t close = s.find(')');
+            if (close != std::string::npos && close > 1 && close <= 5) {
+                bool digits = true;
+                for (size_t i = 1; i < close; ++i) {
+                    if (s[i] < '0' || s[i] > '9') {
+                        digits = false;
+                        break;
+                    }
+                }
+                if (digits && close + 1 < s.size() && s[close + 1] == ' ') {
+                    return s.substr(close + 2);
+                }
+            }
+        }
+        return s;
+    }
+
+    void poll_media_window_fallback(MediaInfo& out) {
         struct EnumCtx {
-            std::wstring title;
+            MediaInfo best;
+            int best_prio = 0;
         } ctx;
+
         EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
             if (!IsWindowVisible(hw)) return TRUE;
-            wchar_t cls[128] {};
-            GetClassNameW(hw, cls, 128);
             wchar_t txt[512] {};
-            GetWindowTextW(hw, txt, 512);
-            std::wstring t(txt);
-            if (t.find(L" - ") != std::wstring::npos && std::wstring(cls).find(L"Chrome_WidgetWin") != std::wstring::npos) {
-                DWORD pid = 0;
-                GetWindowThreadProcessId(hw, &pid);
-                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-                if (hp) {
-                    wchar_t exe[MAX_PATH] {};
-                    DWORD sz = MAX_PATH;
-                    if (QueryFullProcessImageNameW(hp, 0, exe, &sz)) {
-                        std::wstring exew(exe, sz);
-                        if (exew.find(L"Spotify.exe") != std::wstring::npos) {
-                            reinterpret_cast<EnumCtx*>(lp)->title = t;
-                            CloseHandle(hp);
-                            return FALSE;
+            int len = GetWindowTextW(hw, txt, 512);
+            if (len <= 0) return TRUE;
+            std::string raw_title = wide_to_utf8(std::wstring(txt, len));
+            if (raw_title.empty()) return TRUE;
+
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hw, &pid);
+            if (!pid) return TRUE;
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (!hp) return TRUE;
+            wchar_t exe[MAX_PATH] {};
+            DWORD sz = MAX_PATH;
+            std::string exe_name;
+            if (QueryFullProcessImageNameW(hp, 0, exe, &sz)) {
+                std::string full = wide_to_utf8(std::wstring(exe, sz));
+                size_t slash = full.find_last_of("\\/");
+                exe_name = ascii_lower(slash != std::string::npos ? full.substr(slash + 1) : full);
+            }
+            CloseHandle(hp);
+            if (exe_name.empty()) return TRUE;
+
+            auto* ctx_ptr = reinterpret_cast<EnumCtx*>(lp);
+            MediaInfo cand;
+            int prio = 0;
+
+            if (exe_name == "spotify.exe") {
+                size_t sep = raw_title.find(" - ");
+                if (sep != std::string::npos) {
+                    cand.active = true;
+                    cand.playing = true;
+                    cand.is_browser = false;
+                    cand.player = "Spotify";
+                    cand.artist = raw_title.substr(0, sep);
+                    cand.title = raw_title.substr(sep + 3);
+                    prio = 3;
+                }
+            } else if (exe_name == "vlc.exe") {
+                static const std::string kVlc = " - VLC media player";
+                if (ends_with_str(raw_title, kVlc)) {
+                    std::string sub = raw_title.substr(0, raw_title.size() - kVlc.size());
+                    if (!sub.empty()) {
+                        cand.active = true;
+                        cand.playing = true;
+                        cand.is_browser = false;
+                        cand.player = "VLC";
+                        size_t sep = sub.find(" - ");
+                        if (sep != std::string::npos) {
+                            cand.artist = sub.substr(0, sep);
+                            cand.title = sub.substr(sep + 3);
+                        } else {
+                            cand.title = sub;
+                            cand.artist = "VLC";
+                        }
+                        prio = 3;
+                    }
+                }
+            } else {
+                std::string browser;
+                std::string tab = raw_title;
+                struct SuffixMap {
+                    const char* exe;
+                    const char* suffix;
+                    const char* label;
+                };
+                static const SuffixMap kBrowsers[] = {
+                    {"chrome.exe", " - Google Chrome", "Chrome"},
+                    {"msedge.exe", " - Microsoft Edge", "Edge"},
+                    {"msedge.exe", " - Microsoft\xE2\x80\x8B Edge", "Edge"},
+                    {"brave.exe", " - Brave", "Brave"},
+                    {"firefox.exe", " \xE2\x80\x94 Mozilla Firefox", "Firefox"},
+                    {"firefox.exe", " - Mozilla Firefox", "Firefox"},
+                    {"opera.exe", " - Opera", "Opera"},
+                    {"vivaldi.exe", " - Vivaldi", "Vivaldi"},
+                };
+                for (const auto& b : kBrowsers) {
+                    if (exe_name == b.exe && ends_with_str(tab, b.suffix)) {
+                        browser = b.label;
+                        tab = tab.substr(0, tab.size() - std::string(b.suffix).size());
+                        break;
+                    }
+                }
+                if (!browser.empty()) {
+                    tab = strip_badge_prefix(tab);
+                    if (ends_with_str(tab, " - YouTube Music")) {
+                        std::string sub = tab.substr(0, tab.size() - 16);
+                        if (!sub.empty()) {
+                            cand.active = true;
+                            cand.playing = true;
+                            cand.is_browser = true;
+                            cand.player = "YouTube Music";
+                            size_t sep = sub.find(" - ");
+                            if (sep != std::string::npos && sep > 0 && sep + 3 < sub.size()) {
+                                cand.title = sub.substr(0, sep);
+                                cand.artist = sub.substr(sep + 3);
+                            } else {
+                                cand.title = sub;
+                                cand.artist = "YouTube Music";
+                            }
+                            prio = 3;
+                        }
+                    } else if (tab == "YouTube Music") {
+                        cand.active = true;
+                        cand.playing = false;
+                        cand.is_browser = true;
+                        cand.player = "YouTube Music";
+                        cand.title = "YouTube Music";
+                        cand.artist = browser;
+                        prio = 1;
+                    } else if (ends_with_str(tab, " - YouTube")) {
+                        std::string sub = tab.substr(0, tab.size() - 10);
+                        if (!sub.empty()) {
+                            cand.active = true;
+                            cand.playing = true;
+                            cand.is_browser = true;
+                            cand.player = "YouTube";
+                            size_t sep = sub.find(" - ");
+                            if (sep != std::string::npos && sep > 0 && sep + 3 < sub.size()) {
+                                cand.artist = sub.substr(0, sep);
+                                cand.title = sub.substr(sep + 3);
+                            } else {
+                                cand.title = sub;
+                                cand.artist = "YouTube";
+                            }
+                            prio = 2;
+                        }
+                    } else if (ends_with_str(tab, " - Spotify")) {
+                        std::string sub = tab.substr(0, tab.size() - 10);
+                        if (!sub.empty()) {
+                            cand.active = true;
+                            cand.playing = true;
+                            cand.is_browser = true;
+                            cand.player = "Spotify Web";
+                            size_t bullet = sub.find(" \xE2\x80\xA2 ");
+                            size_t sep = sub.find(" - ");
+                            if (bullet != std::string::npos && bullet > 0 && bullet + 5 < sub.size()) {
+                                cand.title = sub.substr(0, bullet);
+                                cand.artist = sub.substr(bullet + 5);
+                            } else if (sep != std::string::npos && sep > 0 && sep + 3 < sub.size()) {
+                                cand.title = sub.substr(0, sep);
+                                cand.artist = sub.substr(sep + 3);
+                            } else {
+                                cand.title = sub;
+                                cand.artist = "Spotify Web";
+                            }
+                            prio = 3;
+                        }
+                    } else if (ends_with_str(tab, " - SoundCloud")) {
+                        std::string sub = tab.substr(0, tab.size() - 13);
+                        if (!sub.empty()) {
+                            cand.active = true;
+                            cand.playing = true;
+                            cand.is_browser = true;
+                            cand.player = "SoundCloud";
+                            size_t by = sub.find(" by ");
+                            if (by != std::string::npos && by > 0 && by + 4 < sub.size()) {
+                                cand.title = sub.substr(0, by);
+                                cand.artist = sub.substr(by + 4);
+                            } else {
+                                cand.title = sub;
+                                cand.artist = "SoundCloud";
+                            }
+                            prio = 2;
                         }
                     }
-                    CloseHandle(hp);
                 }
+            }
+
+            if (prio > ctx_ptr->best_prio) {
+                ctx_ptr->best = std::move(cand);
+                ctx_ptr->best_prio = prio;
+                if (prio >= 3) return FALSE;
             }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&ctx));
 
-        if (!ctx.title.empty()) {
-            size_t sep = ctx.title.find(L" - ");
-            out.active = true;
-            out.playing = true;
-            out.player = "Spotify";
-            out.artist = wide_to_utf8(ctx.title.substr(0, sep));
-            out.title = wide_to_utf8(ctx.title.substr(sep + 3));
+        if (ctx.best_prio > 0) {
+            out = std::move(ctx.best);
         }
     }
 
@@ -1890,15 +2659,432 @@ private:
         dib_h_ = h;
     }
 
+    void capture_and_build_backdrop() {
+        backdrop_dirty_ = false;
+        if (!dc_rt_ || pending_cap_w_ < 8 || pending_cap_h_ < 8) return;
+
+        int cw = pending_cap_w_;
+        int ch = pending_cap_h_;
+        HDC scr_dc = GetDC(nullptr);
+        if (!scr_dc) return;
+
+        HDC mem_dc = CreateCompatibleDC(scr_dc);
+        BITMAPINFO bmi {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = cw;
+        bmi.bmiHeader.biHeight = -ch;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* raw_bits = nullptr;
+        HBITMAP cap_bmp = CreateDIBSection(scr_dc, &bmi, DIB_RGB_COLORS, &raw_bits, nullptr, 0);
+        if (!mem_dc || !cap_bmp || !raw_bits) {
+            if (cap_bmp) DeleteObject(cap_bmp);
+            if (mem_dc) DeleteDC(mem_dc);
+            ReleaseDC(nullptr, scr_dc);
+            return;
+        }
+        HGDIOBJ old_bmp = SelectObject(mem_dc, cap_bmp);
+        BOOL blit_ok = BitBlt(mem_dc, 0, 0, cw, ch, scr_dc, pending_cap_x_, pending_cap_y_, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        ReleaseDC(nullptr, scr_dc);
+
+        if (!blit_ok) {
+            DeleteObject(cap_bmp);
+            DeleteDC(mem_dc);
+            return;
+        }
+
+        uint32_t* px = static_cast<uint32_t*>(raw_bits);
+
+        // Inpaint previous small compact pill area using adjacent clean desktop pixels to avoid self-darkening
+        if (pending_mask_valid_) {
+            int ml = std::max(0, static_cast<int>(pending_mask_rect_.left) - pending_cap_x_);
+            int mt = std::max(0, static_cast<int>(pending_mask_rect_.top) - pending_cap_y_);
+            int mr = std::min(cw, static_cast<int>(pending_mask_rect_.right) - pending_cap_x_);
+            int mb = std::min(ch, static_cast<int>(pending_mask_rect_.bottom) - pending_cap_y_);
+            if (mr > ml && mb > mt && (mb - mt) < ch - 8) {
+                int xl = std::max(0, ml - 4);
+                int xr = std::min(cw - 1, mr + 3);
+                int yb = std::min(ch - 1, mb + 4);
+                int mw = std::max(1, mr - ml);
+                for (int y = mt; y < mb; ++y) {
+                    int row_off = y * cw;
+                    uint32_t pl = px[row_off + xl];
+                    uint32_t pr = px[row_off + xr];
+                    for (int x = ml; x < mr; ++x) {
+                        uint32_t pb = px[yb * cw + x];
+                        float u = static_cast<float>(x - ml) / static_cast<float>(mw);
+                        int hb = static_cast<int>((pl & 0xFF) * (1.0f - u) + (pr & 0xFF) * u);
+                        int hg = static_cast<int>(((pl >> 8) & 0xFF) * (1.0f - u) + ((pr >> 8) & 0xFF) * u);
+                        int hr = static_cast<int>(((pl >> 16) & 0xFF) * (1.0f - u) + ((pr >> 16) & 0xFF) * u);
+                        int ob = (hb + static_cast<int>(pb & 0xFF)) >> 1;
+                        int og = (hg + static_cast<int>((pb >> 8) & 0xFF)) >> 1;
+                        int or_ = (hr + static_cast<int>((pb >> 16) & 0xFF)) >> 1;
+                        px[row_off + x] = (0xFFu << 24) |
+                                          (static_cast<uint32_t>(or_) << 16) |
+                                          (static_cast<uint32_t>(og) << 8) |
+                                          static_cast<uint32_t>(ob);
+                    }
+                }
+            }
+        }
+
+        // 2x downsample for subtle crisp Gaussian approximation
+        const int ds = 2;
+        int dw = std::max(8, cw / ds);
+        int dh = std::max(8, ch / ds);
+        std::vector<uint32_t> buf(static_cast<size_t>(dw * dh), 0xFF000000u);
+        std::vector<uint32_t> tmp(static_cast<size_t>(dw * dh), 0xFF000000u);
+
+        for (int dy = 0; dy < dh; ++dy) {
+            int y0 = dy * ds;
+            int y1 = std::min(ch, y0 + ds);
+            for (int dx = 0; dx < dw; ++dx) {
+                int x0 = dx * ds;
+                int x1 = std::min(cw, x0 + ds);
+                int sb = 0, sg = 0, sr = 0, cnt = 0;
+                for (int sy = y0; sy < y1; ++sy) {
+                    const uint32_t* row = px + sy * cw;
+                    for (int sx = x0; sx < x1; ++sx) {
+                        uint32_t c = row[sx];
+                        sb += static_cast<int>(c & 0xFF);
+                        sg += static_cast<int>((c >> 8) & 0xFF);
+                        sr += static_cast<int>((c >> 16) & 0xFF);
+                        ++cnt;
+                    }
+                }
+                if (cnt > 0) {
+                    buf[static_cast<size_t>(dy * dw + dx)] =
+                        (0xFFu << 24) |
+                        (static_cast<uint32_t>(sr / cnt) << 16) |
+                        (static_cast<uint32_t>(sg / cnt) << 8) |
+                        static_cast<uint32_t>(sb / cnt);
+                }
+            }
+        }
+
+        DeleteObject(cap_bmp);
+        DeleteDC(mem_dc);
+
+        // Save crisp 2x downsampled copy for ultra-clear compact Idle pill glass (~2.3px light frost)
+        std::vector<uint32_t> cbuf = buf;
+        std::vector<uint32_t> ctmp(cbuf.size(), 0xFF000000u);
+        {
+            constexpr int CR = 1;
+            constexpr int CK = 2 * CR + 1;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int y = 0; y < dh; ++y) {
+                    const uint32_t* srow = cbuf.data() + y * dw;
+                    uint32_t* drow = ctmp.data() + y * dw;
+                    int sb = 0, sg = 0, sr = 0;
+                    for (int k = -CR; k <= CR; ++k) {
+                        uint32_t p = srow[std::max(0, std::min(dw - 1, k))];
+                        sb += static_cast<int>(p & 0xFF);
+                        sg += static_cast<int>((p >> 8) & 0xFF);
+                        sr += static_cast<int>((p >> 16) & 0xFF);
+                    }
+                    for (int x = 0; x < dw; ++x) {
+                        drow[x] = (0xFFu << 24) |
+                                  (static_cast<uint32_t>(sr / CK) << 16) |
+                                  (static_cast<uint32_t>(sg / CK) << 8) |
+                                  static_cast<uint32_t>(sb / CK);
+                        uint32_t p_out = srow[std::max(0, x - CR)];
+                        uint32_t p_in = srow[std::min(dw - 1, x + CR + 1)];
+                        sb += static_cast<int>(p_in & 0xFF) - static_cast<int>(p_out & 0xFF);
+                        sg += static_cast<int>((p_in >> 8) & 0xFF) - static_cast<int>((p_out >> 8) & 0xFF);
+                        sr += static_cast<int>((p_in >> 16) & 0xFF) - static_cast<int>((p_out >> 16) & 0xFF);
+                    }
+                }
+                for (int x = 0; x < dw; ++x) {
+                    int sb = 0, sg = 0, sr = 0;
+                    for (int k = -CR; k <= CR; ++k) {
+                        uint32_t p = ctmp[static_cast<size_t>(std::max(0, std::min(dh - 1, k)) * dw + x)];
+                        sb += static_cast<int>(p & 0xFF);
+                        sg += static_cast<int>((p >> 8) & 0xFF);
+                        sr += static_cast<int>((p >> 16) & 0xFF);
+                    }
+                    for (int y = 0; y < dh; ++y) {
+                        cbuf[static_cast<size_t>(y * dw + x)] =
+                            (0xFFu << 24) |
+                            (static_cast<uint32_t>(sr / CK) << 16) |
+                            (static_cast<uint32_t>(sg / CK) << 8) |
+                            static_cast<uint32_t>(sb / CK);
+                        uint32_t p_out = ctmp[static_cast<size_t>(std::max(0, y - CR) * dw + x)];
+                        uint32_t p_in = ctmp[static_cast<size_t>(std::min(dh - 1, y + CR + 1) * dw + x)];
+                        sb += static_cast<int>(p_in & 0xFF) - static_cast<int>(p_out & 0xFF);
+                        sg += static_cast<int>((p_in >> 8) & 0xFF) - static_cast<int>((p_out >> 8) & 0xFF);
+                        sr += static_cast<int>((p_in >> 16) & 0xFF) - static_cast<int>((p_out >> 16) & 0xFF);
+                    }
+                }
+            }
+            for (size_t i = 0; i < cbuf.size(); ++i) {
+                uint32_t c = cbuf[i];
+                int b = static_cast<int>(c & 0xFF);
+                int g = static_cast<int>((c >> 8) & 0xFF);
+                int r = static_cast<int>((c >> 16) & 0xFF);
+                int lum = (r * 30 + g * 59 + b * 11) / 100;
+                if (lum > 175) {
+                    float target = 175.0f + static_cast<float>(lum - 175) * 0.45f;
+                    float sc = target / static_cast<float>(lum);
+                    r = std::min(255, static_cast<int>(r * sc));
+                    g = std::min(255, static_cast<int>(g * sc));
+                    b = std::min(255, static_cast<int>(b * sc));
+                }
+                cbuf[i] = (0xFFu << 24) |
+                          (static_cast<uint32_t>(r) << 16) |
+                          (static_cast<uint32_t>(g) << 8) |
+                          static_cast<uint32_t>(b);
+            }
+        }
+
+        // 2-pass separable sliding box blur (R = 2 -> lighter translucent titanium glass frost)
+        constexpr int R = 2;
+        constexpr int K = 2 * R + 1;
+        for (int pass = 0; pass < 2; ++pass) {
+            // Horizontal pass: buf -> tmp
+            for (int y = 0; y < dh; ++y) {
+                const uint32_t* srow = buf.data() + y * dw;
+                uint32_t* drow = tmp.data() + y * dw;
+                int sb = 0, sg = 0, sr = 0;
+                for (int k = -R; k <= R; ++k) {
+                    uint32_t p = srow[std::max(0, std::min(dw - 1, k))];
+                    sb += static_cast<int>(p & 0xFF);
+                    sg += static_cast<int>((p >> 8) & 0xFF);
+                    sr += static_cast<int>((p >> 16) & 0xFF);
+                }
+                for (int x = 0; x < dw; ++x) {
+                    drow[x] = (0xFFu << 24) |
+                              (static_cast<uint32_t>(sr / K) << 16) |
+                              (static_cast<uint32_t>(sg / K) << 8) |
+                              static_cast<uint32_t>(sb / K);
+                    uint32_t p_out = srow[std::max(0, x - R)];
+                    uint32_t p_in = srow[std::min(dw - 1, x + R + 1)];
+                    sb += static_cast<int>(p_in & 0xFF) - static_cast<int>(p_out & 0xFF);
+                    sg += static_cast<int>((p_in >> 8) & 0xFF) - static_cast<int>((p_out >> 8) & 0xFF);
+                    sr += static_cast<int>((p_in >> 16) & 0xFF) - static_cast<int>((p_out >> 16) & 0xFF);
+                }
+            }
+            // Vertical pass: tmp -> buf
+            for (int x = 0; x < dw; ++x) {
+                int sb = 0, sg = 0, sr = 0;
+                for (int k = -R; k <= R; ++k) {
+                    uint32_t p = tmp[static_cast<size_t>(std::max(0, std::min(dh - 1, k)) * dw + x)];
+                    sb += static_cast<int>(p & 0xFF);
+                    sg += static_cast<int>((p >> 8) & 0xFF);
+                    sr += static_cast<int>((p >> 16) & 0xFF);
+                }
+                for (int y = 0; y < dh; ++y) {
+                    buf[static_cast<size_t>(y * dw + x)] =
+                        (0xFFu << 24) |
+                        (static_cast<uint32_t>(sr / K) << 16) |
+                        (static_cast<uint32_t>(sg / K) << 8) |
+                        static_cast<uint32_t>(sb / K);
+                    uint32_t p_out = tmp[static_cast<size_t>(std::max(0, y - R) * dw + x)];
+                    uint32_t p_in = tmp[static_cast<size_t>(std::min(dh - 1, y + R + 1) * dw + x)];
+                    sb += static_cast<int>(p_in & 0xFF) - static_cast<int>(p_out & 0xFF);
+                    sg += static_cast<int>((p_in >> 8) & 0xFF) - static_cast<int>((p_out >> 8) & 0xFF);
+                    sr += static_cast<int>((p_in >> 16) & 0xFF) - static_cast<int>((p_out >> 16) & 0xFF);
+                }
+            }
+        }
+
+        // Adaptive highlight-only shoulder: preserves dark/mid/colored wallpapers at full richness while taming bright white pages
+        for (size_t i = 0; i < buf.size(); ++i) {
+            uint32_t c = buf[i];
+            int b = static_cast<int>(c & 0xFF);
+            int g = static_cast<int>((c >> 8) & 0xFF);
+            int r = static_cast<int>((c >> 16) & 0xFF);
+            int lum = (r * 30 + g * 59 + b * 11) / 100;
+            if (lum > 140) {
+                float target = 140.0f + static_cast<float>(lum - 140) * 0.35f;
+                float sc = target / static_cast<float>(lum);
+                r = std::min(255, static_cast<int>(r * sc));
+                g = std::min(255, static_cast<int>(g * sc));
+                b = std::min(255, static_cast<int>(b * sc));
+            }
+            buf[i] = (0xFFu << 24) |
+                     (static_cast<uint32_t>(r) << 16) |
+                     (static_cast<uint32_t>(g) << 8) |
+                     static_cast<uint32_t>(b);
+        }
+
+        safe_release(backdrop_bmp_);
+        safe_release(backdrop_compact_bmp_);
+        D2D1_BITMAP_PROPERTIES bprops = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (SUCCEEDED(dc_rt_->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(dw), static_cast<UINT32>(dh)),
+                buf.data(),
+                static_cast<UINT32>(dw * 4),
+                bprops,
+                &backdrop_bmp_)) && backdrop_bmp_) {
+            backdrop_px_x_ = pending_cap_x_;
+            backdrop_px_y_ = pending_cap_y_;
+            backdrop_px_w_ = cw;
+            backdrop_px_h_ = ch;
+            dc_rt_->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT32>(dw), static_cast<UINT32>(dh)),
+                cbuf.data(),
+                static_cast<UINT32>(dw * 4),
+                bprops,
+                &backdrop_compact_bmp_);
+        }
+    }
+
+    static float query_window_dpi_scale(HWND hw) {
+        UINT dpi = 96;
+        if (hw) {
+            if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
+                using GetDpiFn = UINT(WINAPI*)(HWND);
+                if (auto fn = reinterpret_cast<GetDpiFn>(reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")))) {
+                    UINT d = fn(hw);
+                    if (d > 0) dpi = d;
+                }
+            }
+        }
+        return static_cast<float>(dpi) / 96.0f;
+    }
+
+    void release_d2d_caches() {
+        for (auto& kv : icon_cache_) {
+            if (kv.second) kv.second->Release();
+        }
+        icon_cache_.clear();
+        for (auto& kv : image_cache_) {
+            if (kv.second) kv.second->Release();
+        }
+        image_cache_.clear();
+    }
+
+    void render_gpu_composition() {
+        if (!ctrl_ || !live_comp_.ready() || win_px_w_ <= 0 || win_px_h_ <= 0) return;
+        if (!live_comp_.resize_if_needed(win_px_w_, win_px_h_)) return;
+
+        ShellVisuals sv = ctrl_->shell_visuals();
+        const float sc = dpi_scale_;
+        if (sv.mode == IslandMode::Hidden || sv.mode == IslandMode::Tucked) {
+            live_comp_.set_backdrop_hidden();
+        } else {
+            float px = (logical_w_ - sv.pill_w) * 0.5f;
+            float py = active_shadow_pad_ * 0.25f;
+            if (py + sv.pill_h > logical_h_ - 2.0f) {
+                py = std::max(0.0f, logical_h_ - sv.pill_h - 2.0f);
+            }
+            if (sv.mode == IslandMode::QuickMenu) {
+                float top_x = px + (sv.pill_w - 86.0f) * 0.5f;
+                live_comp_.set_backdrop_slot(0, true, top_x * sc, py * sc, 86.0f * sc, 26.0f * sc,
+                                             13.0f * sc, flat_top_, true);
+                live_comp_.set_backdrop_slot(1, true, px * sc, (py + 36.0f) * sc, sv.pill_w * sc,
+                                             (sv.pill_h - 36.0f) * sc, 20.0f * sc, false, false);
+                live_comp_.set_backdrop_slot(2, false, 0, 0, 0, 0, 0, false, false);
+            } else if (sv.split_music_bubble || sv.hw_pill_visible) {
+                float mr = std::min(sv.br, std::min(sv.split_main_w, sv.pill_h) * 0.5f);
+                live_comp_.set_backdrop_slot(0, true, (px + sv.split_main_x) * sc, py * sc, sv.split_main_w * sc, sv.pill_h * sc,
+                                             mr * sc, (sv.tl <= 0.5f), true);
+                if (sv.split_music_bubble) {
+                    live_comp_.set_backdrop_slot(1, true, (px + sv.split_music_x) * sc, py * sc, sv.split_bubble_d * sc, sv.pill_h * sc,
+                                                 (sv.pill_h * 0.5f) * sc, false, true);
+                } else {
+                    live_comp_.set_backdrop_slot(1, false, 0, 0, 0, 0, 0, false, false);
+                }
+                if (sv.hw_pill_visible && sv.hw_pill_w >= 32.0f) {
+                    float hr = std::min(sv.br, std::min(sv.hw_pill_w, sv.pill_h) * 0.5f);
+                    live_comp_.set_backdrop_slot(2, true, (px + sv.hw_pill_x) * sc, py * sc, sv.hw_pill_w * sc, sv.pill_h * sc,
+                                                 hr * sc, (sv.tl <= 0.5f), true);
+                } else {
+                    live_comp_.set_backdrop_slot(2, false, 0, 0, 0, 0, 0, false, false);
+                }
+            } else {
+                bool compact = (sv.mode == IslandMode::Idle && sv.pill_h <= sv.idle_h + 16.0f);
+                live_comp_.set_backdrop_slot(0, true, px * sc, py * sc, sv.pill_w * sc, sv.pill_h * sc,
+                                             sv.br * sc, (sv.tl <= 0.5f), compact);
+                live_comp_.set_backdrop_slot(1, false, 0, 0, 0, 0, 0, false, false);
+                live_comp_.set_backdrop_slot(2, false, 0, 0, 0, 0, 0, false, false);
+            }
+        }
+
+        ID2D1DeviceContext* ctx = live_comp_.d2d_context();
+        if (!ctx) return;
+        ctx->SetDpi(96.0f * sc, 96.0f * sc);
+        ctx->BeginDraw();
+        ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
+        {
+            D2DCanvas canvas(d2d_factory_, ctx, dw_factory_, &icon_cache_, &image_cache_, &fmt_cache_);
+            ctrl_->render(canvas, logical_w_, logical_h_);
+        }
+        HRESULT hr = ctx->EndDraw();
+        if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+            release_d2d_caches();
+            live_comp_.init(hwnd_, d2d_factory_, dpi_scale_);
+            return;
+        }
+        live_comp_.present();
+    }
+
     void render_layered() {
+        if (use_gpu_comp_) {
+            render_gpu_composition();
+            return;
+        }
         if (!ctrl_ || !dc_rt_ || !dib_dc_ || dib_w_ <= 0 || dib_h_ <= 0) return;
         RECT rc{0, 0, dib_w_, dib_h_};
         if (FAILED(dc_rt_->BindDC(dib_dc_, &rc))) return;
+        if (backdrop_dirty_) {
+            capture_and_build_backdrop();
+        }
         dc_rt_->SetDpi(96.0f * dpi_scale_, 96.0f * dpi_scale_);
         dc_rt_->BeginDraw();
         dc_rt_->Clear(D2D1::ColorF(0, 0, 0, 0));
         {
             D2DCanvas canvas(d2d_factory_, dc_rt_, dw_factory_, &icon_cache_, &image_cache_, &fmt_cache_);
+            if (backdrop_bmp_ && backdrop_px_w_ > 0 && backdrop_px_h_ > 0) {
+                ShellVisuals sv = ctrl_->shell_visuals();
+                if (sv.mode != IslandMode::Hidden && sv.mode != IslandMode::Tucked) {
+                    float px = (logical_w_ - sv.pill_w) * 0.5f;
+                    float py = active_shadow_pad_ * 0.25f;
+                    if (py + sv.pill_h > logical_h_ - 2.0f) {
+                        py = std::max(0.0f, logical_h_ - sv.pill_h - 2.0f);
+                    }
+                    Rect dst_dip{
+                        static_cast<float>(backdrop_px_x_ - win_x_) / dpi_scale_,
+                        static_cast<float>(backdrop_px_y_ - win_y_) / dpi_scale_,
+                        static_cast<float>(backdrop_px_w_) / dpi_scale_,
+                        static_cast<float>(backdrop_px_h_) / dpi_scale_
+                    };
+                    ID2D1Bitmap* active_bd = (sv.mode == IslandMode::Idle && backdrop_compact_bmp_)
+                                                 ? backdrop_compact_bmp_
+                                                 : backdrop_bmp_;
+                    if (sv.mode == IslandMode::QuickMenu) {
+                        Rect top_pill{px + (sv.pill_w - 86.0f) * 0.5f, py, 86.0f, 26.0f};
+                        float top_rad = flat_top_ ? 0.0f : 13.0f;
+                        canvas.draw_backdrop_bitmap(active_bd, dst_dip, top_pill, top_rad, top_rad, 13.0f, 13.0f);
+                        Rect pop{px, py + 36.0f, sv.pill_w, sv.pill_h - 36.0f};
+                        canvas.draw_backdrop_bitmap(backdrop_bmp_, dst_dip, pop, 20.0f, 20.0f, 20.0f, 20.0f);
+                    } else if (sv.split_music_bubble || sv.hw_pill_visible) {
+                        Rect main_pill{px + sv.split_main_x, py, sv.split_main_w, sv.pill_h};
+                        float mr = std::min(sv.br, std::min(main_pill.w, main_pill.h) * 0.5f);
+                        float mtl = (sv.tl <= 0.5f) ? 0.0f : mr;
+                        float mtr = (sv.tr <= 0.5f) ? 0.0f : mr;
+                        canvas.draw_backdrop_bitmap(active_bd, dst_dip, main_pill, mtl, mtr, mr, mr);
+                        if (sv.split_music_bubble) {
+                            Rect bub{px + sv.split_music_x, py, sv.split_bubble_d, sv.pill_h};
+                            float br_c = sv.pill_h * 0.5f;
+                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, bub, br_c, br_c, br_c, br_c);
+                        }
+                        if (sv.hw_pill_visible && sv.hw_pill_w >= 32.0f) {
+                            Rect hwp{px + sv.hw_pill_x, py, sv.hw_pill_w, sv.pill_h};
+                            float hr = std::min(sv.br, std::min(hwp.w, hwp.h) * 0.5f);
+                            float htl = (sv.tl <= 0.5f) ? 0.0f : hr;
+                            float htr = (sv.tr <= 0.5f) ? 0.0f : hr;
+                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, hwp, htl, htr, hr, hr);
+                        }
+                    } else {
+                        Rect pill{px, py, sv.pill_w, sv.pill_h};
+                        canvas.draw_backdrop_bitmap(active_bd, dst_dip, pill, sv.tl, sv.tr, sv.br, sv.bl);
+                    }
+                }
+            }
             ctrl_->render(canvas, logical_w_, logical_h_);
         }
         dc_rt_->EndDraw();
@@ -2104,21 +3290,17 @@ private:
     }
 
     void cleanup_render_resources() {
-        for (auto& kv : icon_cache_) {
-            if (kv.second) kv.second->Release();
-        }
-        icon_cache_.clear();
-        for (auto& kv : image_cache_) {
-            if (kv.second) kv.second->Release();
-        }
-        image_cache_.clear();
+        release_d2d_caches();
         for (auto& kv : fmt_cache_) {
             if (kv.second) kv.second->Release();
         }
         fmt_cache_.clear();
+        live_comp_.shutdown();
         if (dib_old_ && dib_dc_) SelectObject(dib_dc_, dib_old_);
         if (dib_bmp_) { DeleteObject(dib_bmp_); dib_bmp_ = nullptr; }
         if (dib_dc_) { DeleteDC(dib_dc_); dib_dc_ = nullptr; }
+        safe_release(backdrop_bmp_);
+        safe_release(backdrop_compact_bmp_);
         safe_release(dc_rt_);
         safe_release(dw_factory_);
         safe_release(d2d_factory_);
@@ -2164,13 +3346,42 @@ private:
     std::mutex notify_mu_;
     std::string pending_notify_title_;
     std::string pending_notify_body_;
-    ID2D1Factory* d2d_factory_ = nullptr;
+    ID2D1Factory1* d2d_factory_ = nullptr;
     ID2D1DCRenderTarget* dc_rt_ = nullptr;
     IDWriteFactory* dw_factory_ = nullptr;
+    win_comp::WinLiveGlassCompositor live_comp_;
+    bool use_gpu_comp_ = false;
+    int win_px_w_ = 260;
+    int win_px_h_ = 80;
     PikoDropTarget* drop_target_ = nullptr;
     std::unordered_map<std::string, ID2D1Bitmap*> icon_cache_;
     std::unordered_map<uint64_t, ID2D1Bitmap*> image_cache_;
     std::unordered_map<uint64_t, IDWriteTextFormat*> fmt_cache_;
+    ID2D1Bitmap* backdrop_bmp_ = nullptr;
+    ID2D1Bitmap* backdrop_compact_bmp_ = nullptr;
+    std::mutex hotkeys_mu_;
+    HotkeyBinding pending_hotkeys_[5];
+    HotkeyBinding hotkey_bindings_[5];
+    std::atomic<uint64_t> gmail_idle_gen_{0};
+    std::mutex gmail_idle_mu_;
+    HANDLE gmail_idle_proc_ = nullptr;
+    int backdrop_px_x_ = 0;
+    int backdrop_px_y_ = 0;
+    int backdrop_px_w_ = 0;
+    int backdrop_px_h_ = 0;
+    int pending_cap_x_ = 0;
+    int pending_cap_y_ = 0;
+    int pending_cap_w_ = 0;
+    int pending_cap_h_ = 0;
+    RECT pending_mask_rect_{};
+    bool pending_mask_valid_ = false;
+    bool backdrop_dirty_ = false;
+    bool backdrop_has_panel_ = false;
+    bool flat_top_ = false;
+    float active_shadow_pad_ = 28.0f;
+    HWND last_fg_hwnd_ = nullptr;
+    ULONGLONG last_backdrop_cap_ms_ = 0;
+    ULONGLONG backdrop_panel_exit_ms_ = 0;
 
     HDC dib_dc_ = nullptr;
     HBITMAP dib_bmp_ = nullptr;
@@ -2187,7 +3398,76 @@ private:
     float active_pill_w_ = 86.0f;
     float active_pill_h_ = 26.0f;
 
+    void start_pacing_thread() {
+        if (pacing_thread_.joinable()) return;
+        pacing_stop_.store(false);
+        pacing_thread_ = std::thread([this]() {
+            using CreateWaitableTimerExWFn = HANDLE (WINAPI*)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+            HANDLE hTimer = nullptr;
+            if (HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+                auto fn = reinterpret_cast<CreateWaitableTimerExWFn>(
+                    reinterpret_cast<void*>(GetProcAddress(k32, "CreateWaitableTimerExW")));
+                if (fn) {
+                    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x00000002) -> sub-ms precision 120Hz pacing
+                    hTimer = fn(nullptr, nullptr, 0x00000002u, TIMER_ALL_ACCESS);
+                }
+            }
+            if (!hTimer) {
+                hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+            }
+
+            constexpr LONGLONG kFrame120Hz100ns = -83333LL; // 8.3333 ms = exact 120.0 FPS
+            while (!pacing_stop_.load(std::memory_order_acquire)) {
+                {
+                    std::unique_lock<std::mutex> lock(pacing_mu_);
+                    pacing_cv_.wait(lock, [this]() {
+                        return pacing_stop_.load(std::memory_order_acquire) ||
+                               pacing_running_.load(std::memory_order_acquire);
+                    });
+                }
+                while (!pacing_stop_.load(std::memory_order_acquire) &&
+                       pacing_running_.load(std::memory_order_acquire)) {
+                    if (hTimer) {
+                        LARGE_INTEGER due {};
+                        due.QuadPart = kFrame120Hz100ns;
+                        SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
+                        WaitForSingleObject(hTimer, 16);
+                    } else {
+                        Sleep(8);
+                    }
+                    if (!pacing_running_.load(std::memory_order_acquire) ||
+                        pacing_stop_.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (hwnd_ && !frame_posted_.exchange(true, std::memory_order_acq_rel)) {
+                        if (!PostMessageW(hwnd_, WM_PIKO_FRAME, 0, 0)) {
+                            frame_posted_.store(false, std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            if (hTimer) CloseHandle(hTimer);
+        });
+    }
+
+    void stop_pacing_thread() {
+        pacing_stop_.store(true, std::memory_order_release);
+        pacing_running_.store(false, std::memory_order_release);
+        pacing_cv_.notify_all();
+        if (pacing_thread_.joinable()) {
+            pacing_thread_.join();
+        }
+    }
+
     bool anim_active_ = false;
+    std::thread pacing_thread_;
+    std::mutex pacing_mu_;
+    std::condition_variable pacing_cv_;
+    std::atomic<bool> pacing_stop_{false};
+    std::atomic<bool> pacing_running_{false};
+    std::atomic<bool> frame_posted_{false};
+    win_hw::WinNativeHwMonitor hw_mon_;
+    win_audio::WinAudioVolume audio_vol_;
     bool tracking_mouse_ = false;
     bool tray_added_ = false;
     HICON tray_icon_ = nullptr;
@@ -2200,7 +3480,6 @@ private:
     std::string cfg_dir_;
     std::string home_dir_;
     std::string exe_path_;
-    std::vector<uint8_t> sounds_[8];
     bool hotkey_ok_[6] = {false, false, false, false, false, false};
 };
 

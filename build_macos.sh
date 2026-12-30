@@ -49,6 +49,7 @@ FRAMEWORKS=(
 
 CORE_SRCS=(
     "src/core/config.cpp"
+    "src/core/file_share.cpp"
     "src/core/i18n.cpp"
     "src/core/ipc.cpp"
     "src/core/app.cpp"
@@ -93,6 +94,7 @@ else
     cp "${ARCH_BINS[0]}" "$APP_DIR/Contents/MacOS/piko-island"
 fi
 rm -f "${ARCH_BINS[@]}"
+strip -x "$APP_DIR/Contents/MacOS/piko-island"
 
 cp "$ROOT_DIR/resources/Info.plist" "$APP_DIR/Contents/Info.plist"
 if [ -f "$ROOT_DIR/resources/AppIcon.icns" ]; then

@@ -1,6 +1,7 @@
 # Build & bundle outputs
 build/
 build*/
+piko-island-rs/
 *.o
 *.obj
 *.a

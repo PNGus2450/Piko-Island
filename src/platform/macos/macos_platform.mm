@@ -8,6 +8,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #include <arpa/inet.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -23,10 +24,12 @@
 #include "../../core/ipc.hpp"
 #include "../../core/json.hpp"
 #include "../../core/platform.hpp"
-#include "../../core/sound_gen.hpp"
 #include "../../core/ui_draw.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <mutex>
@@ -452,12 +455,6 @@ public:
             }
         }
 
-        for (int k = static_cast<int>(SoundKind::Done); k <= static_cast<int>(SoundKind::Dizzy); ++k) {
-            SoundKind sk = static_cast<SoundKind>(k);
-            std::vector<uint8_t> wav = generate_sound_wav(sk);
-            sound_data_[k] = [NSData dataWithBytes:wav.data() length:wav.size()];
-        }
-
         net_queue_ = dispatch_queue_create("com.pikoisland.netmonitor", DISPATCH_QUEUE_SERIAL);
         path_monitor_ = nw_path_monitor_create();
         nw_path_monitor_set_queue(path_monitor_, net_queue_);
@@ -501,33 +498,104 @@ public:
         present_if_needed();
     }
 
-    void register_hotkeys() {
-        EventTypeSpec spec;
-        spec.eventClass = kEventClassKeyboard;
-        spec.eventKind = kEventHotKeyPressed;
-        InstallApplicationEventHandler(&MacPlatform::hotkey_callback, 1, &spec, this, &event_handler_ref_);
-
-        struct hk_def {
-            HotkeyId id;
-            UInt32 keycode;
-            UInt32 mods;
-        };
-        const hk_def defs[5] = {
-            {HotkeyId::ToggleExpand, kVK_Space, controlKey | optionKey},
-            {HotkeyId::ToggleTimer, kVK_ANSI_T, controlKey | optionKey},
-            {HotkeyId::ToggleStopwatch, kVK_ANSI_S, controlKey | optionKey},
-            {HotkeyId::AskScreen, kVK_ANSI_A, controlKey | optionKey},
-            {HotkeyId::ToggleHide, kVK_ANSI_I, controlKey | optionKey},
-        };
-        for (const auto& d : defs) {
-            EventHotKeyID hkid;
-            hkid.signature = 'PIKO';
-            hkid.id = static_cast<UInt32>(d.id);
-            EventHotKeyRef ref = nullptr;
-            OSStatus st = RegisterEventHotKey(d.keycode, d.mods, hkid, GetApplicationEventTarget(), 0, &ref);
-            hotkey_ok_[static_cast<int>(d.id)] = (st == noErr && ref != nullptr);
-            if (ref) hotkey_refs_.push_back(ref);
+    static bool ascii_to_mac_vk(uint32_t code, UInt32& out_vk) {
+        if (code == 0x20) { out_vk = kVK_Space; return true; }
+        switch (code) {
+            case 'A': out_vk = kVK_ANSI_A; return true;
+            case 'B': out_vk = kVK_ANSI_B; return true;
+            case 'C': out_vk = kVK_ANSI_C; return true;
+            case 'D': out_vk = kVK_ANSI_D; return true;
+            case 'E': out_vk = kVK_ANSI_E; return true;
+            case 'F': out_vk = kVK_ANSI_F; return true;
+            case 'G': out_vk = kVK_ANSI_G; return true;
+            case 'H': out_vk = kVK_ANSI_H; return true;
+            case 'I': out_vk = kVK_ANSI_I; return true;
+            case 'J': out_vk = kVK_ANSI_J; return true;
+            case 'K': out_vk = kVK_ANSI_K; return true;
+            case 'L': out_vk = kVK_ANSI_L; return true;
+            case 'M': out_vk = kVK_ANSI_M; return true;
+            case 'N': out_vk = kVK_ANSI_N; return true;
+            case 'O': out_vk = kVK_ANSI_O; return true;
+            case 'P': out_vk = kVK_ANSI_P; return true;
+            case 'Q': out_vk = kVK_ANSI_Q; return true;
+            case 'R': out_vk = kVK_ANSI_R; return true;
+            case 'S': out_vk = kVK_ANSI_S; return true;
+            case 'T': out_vk = kVK_ANSI_T; return true;
+            case 'U': out_vk = kVK_ANSI_U; return true;
+            case 'V': out_vk = kVK_ANSI_V; return true;
+            case 'W': out_vk = kVK_ANSI_W; return true;
+            case 'X': out_vk = kVK_ANSI_X; return true;
+            case 'Y': out_vk = kVK_ANSI_Y; return true;
+            case 'Z': out_vk = kVK_ANSI_Z; return true;
+            case '0': out_vk = kVK_ANSI_0; return true;
+            case '1': out_vk = kVK_ANSI_1; return true;
+            case '2': out_vk = kVK_ANSI_2; return true;
+            case '3': out_vk = kVK_ANSI_3; return true;
+            case '4': out_vk = kVK_ANSI_4; return true;
+            case '5': out_vk = kVK_ANSI_5; return true;
+            case '6': out_vk = kVK_ANSI_6; return true;
+            case '7': out_vk = kVK_ANSI_7; return true;
+            case '8': out_vk = kVK_ANSI_8; return true;
+            case '9': out_vk = kVK_ANSI_9; return true;
+            case 0x70: out_vk = kVK_F1; return true;
+            case 0x71: out_vk = kVK_F2; return true;
+            case 0x72: out_vk = kVK_F3; return true;
+            case 0x73: out_vk = kVK_F4; return true;
+            case 0x74: out_vk = kVK_F5; return true;
+            case 0x75: out_vk = kVK_F6; return true;
+            case 0x76: out_vk = kVK_F7; return true;
+            case 0x77: out_vk = kVK_F8; return true;
+            case 0x78: out_vk = kVK_F9; return true;
+            case 0x79: out_vk = kVK_F10; return true;
+            case 0x7A: out_vk = kVK_F11; return true;
+            case 0x7B: out_vk = kVK_F12; return true;
+            default: return false;
         }
+    }
+
+    void register_hotkeys() {
+        HotkeyBinding defaults[5];
+        update_hotkeys(defaults);
+    }
+
+    void update_hotkeys(const HotkeyBinding bindings[5]) override {
+        Settings tmp_s;
+        for (int i = 0; i < 5; ++i) tmp_s.hotkeys[i] = bindings[i];
+        auto apply = ^{
+            if (!event_handler_ref_) {
+                EventTypeSpec spec;
+                spec.eventClass = kEventClassKeyboard;
+                spec.eventKind = kEventHotKeyPressed;
+                InstallApplicationEventHandler(&MacPlatform::hotkey_callback, 1, &spec, this, &event_handler_ref_);
+            }
+            for (EventHotKeyRef ref : hotkey_refs_) {
+                UnregisterEventHotKey(ref);
+            }
+            hotkey_refs_.clear();
+            for (int i = 0; i < 5; ++i) {
+                int id = i + 1;
+                HotkeyBinding b = effective_hotkey_binding(tmp_s, id, true);
+                UInt32 vk = kVK_Space;
+                if (!ascii_to_mac_vk(b.vk, vk)) {
+                    hotkey_ok_[id] = false;
+                    continue;
+                }
+                UInt32 mods = 0;
+                if (b.mods & kModCtrl) mods |= controlKey;
+                if (b.mods & kModAlt) mods |= optionKey;
+                if (b.mods & kModShift) mods |= shiftKey;
+                if (b.mods & kModSuper) mods |= cmdKey;
+                EventHotKeyID hkid;
+                hkid.signature = 'PIKO';
+                hkid.id = static_cast<UInt32>(id);
+                EventHotKeyRef ref = nullptr;
+                OSStatus st = RegisterEventHotKey(vk, mods, hkid, GetApplicationEventTarget(), 0, &ref);
+                hotkey_ok_[id] = (st == noErr && ref != nullptr);
+                if (ref) hotkey_refs_.push_back(ref);
+            }
+        };
+        if ([NSThread isMainThread]) apply();
+        else dispatch_async(dispatch_get_main_queue(), apply);
     }
 
     void unregister_hotkeys() {
@@ -565,7 +633,7 @@ public:
                 }
                 if (!anim_timer_) {
                     last_tick_time_ = CACurrentMediaTime();
-                    anim_timer_ = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 60.0)
+                    anim_timer_ = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 120.0)
                                                                   repeats:YES
                                                                     block:^(NSTimer* _Nonnull) {
                         CFTimeInterval now = CACurrentMediaTime();
@@ -590,13 +658,75 @@ public:
     }
 
     void play_sound(SoundKind kind) override {
-        int k = static_cast<int>(kind);
-        NSData* data = sound_data_[k];
-        if (!data) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSSound* snd = [[NSSound alloc] initWithData:data];
-            [snd play];
+        (void)kind;
+    }
+
+    bool get_system_volume(float& out_level, bool& out_muted) override {
+        bool ok = false;
+        std::string res = run_ns_applescript(
+            "set v to get volume settings\n"
+            "return (output volume of v as string) & \"\t\" & (output muted of v as string)",
+            nullptr, &ok);
+        if (!ok || res.empty()) return false;
+        auto cols = split_tab_fields(res);
+        if (cols.size() < 2) return false;
+        int pct = std::atoi(cols[0].c_str());
+        out_level = std::max(0.0f, std::min(1.0f, static_cast<float>(pct) / 100.0f));
+        out_muted = (cols[1] == "true" || cols[1] == "1");
+        return true;
+    }
+
+    void set_system_volume(float level) override {
+        int pct = std::max(0, std::min(100, static_cast<int>(std::lround(level * 100.0f))));
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            std::string sc = "set volume output volume " + std::to_string(pct);
+            if (pct > 0) sc += "\nset volume output muted false";
+            run_ns_applescript(sc);
         });
+    }
+
+    void set_system_mute(bool muted) override {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+            run_ns_applescript(muted ? "set volume output muted true" : "set volume output muted false");
+        });
+    }
+
+    bool poll_hwinfo_stats(HardwareStats& out) override {
+        mach_port_t host = mach_host_self();
+        host_cpu_load_info_data_t cpuinfo {};
+        mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+        kern_return_t kr = host_statistics(
+            host, HOST_CPU_LOAD_INFO, reinterpret_cast<host_info_t>(&cpuinfo), &count);
+        mach_port_deallocate(mach_task_self(), host);
+        if (kr != KERN_SUCCESS) return false;
+
+        uint64_t user = static_cast<uint64_t>(cpuinfo.cpu_ticks[CPU_STATE_USER]);
+        uint64_t sys  = static_cast<uint64_t>(cpuinfo.cpu_ticks[CPU_STATE_SYSTEM]);
+        uint64_t idle = static_cast<uint64_t>(cpuinfo.cpu_ticks[CPU_STATE_IDLE]);
+        uint64_t nice = static_cast<uint64_t>(cpuinfo.cpu_ticks[CPU_STATE_NICE]);
+        uint64_t total = user + sys + idle + nice;
+        uint64_t busy  = user + sys + nice;
+
+        if (has_prev_cpu_ && total > prev_cpu_total_) {
+            uint64_t dt = total - prev_cpu_total_;
+            uint64_t db = (busy >= prev_cpu_busy_) ? (busy - prev_cpu_busy_) : 0;
+            double pct = 100.0 * static_cast<double>(db) / static_cast<double>(dt);
+            last_cpu_pct_ = std::max(0, std::min(100, static_cast<int>(std::lround(pct))));
+        } else if (!has_prev_cpu_ && total > 0) {
+            double pct = 100.0 * static_cast<double>(busy) / static_cast<double>(total);
+            last_cpu_pct_ = std::max(0, std::min(100, static_cast<int>(std::lround(pct))));
+        }
+        prev_cpu_total_ = total;
+        prev_cpu_busy_ = busy;
+        has_prev_cpu_ = true;
+
+        out = HardwareStats{};
+        out.hwinfo_connected = true;
+        out.native_active = true;
+        out.has_cpu_usage = true;
+        out.cpu_usage_pct = last_cpu_pct_;
+        out.cpu_sensor_name = "macOS CPU";
+        return true;
     }
 
     bool media_control_trusted() const override {
@@ -749,6 +879,104 @@ public:
             } else {
                 if (cb) cb(false, "NO_PERMISSION_BROWSER");
             }
+        });
+    }
+
+    void media_seek(
+        double position_sec,
+        std::function<void(bool ok, std::string err)> cb) override {
+        double target = std::max(0.0, position_sec);
+        media_seek_impl(false, target, std::move(cb));
+    }
+
+    void media_seek_delta(
+        double delta_sec,
+        std::function<void(bool ok, std::string err)> cb) override {
+        media_seek_impl(true, delta_sec, std::move(cb));
+    }
+
+    void media_seek_impl(
+        bool is_delta,
+        double val,
+        std::function<void(bool ok, std::string err)> cb) {
+        std::string target_player;
+        std::string bid;
+        {
+            std::lock_guard<std::mutex> lock(media_mu_);
+            target_player = last_player_;
+            bid = last_bundle_id_;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            char num_buf[64];
+            std::snprintf(num_buf, sizeof(num_buf), "%.3f", val);
+            std::string num_s(num_buf);
+
+            if (bid == "com.spotify.client" || bid == "com.apple.Music") {
+                std::string app_name = (bid == "com.apple.Music") ? "Music" : "Spotify";
+                std::string script;
+                if (is_delta) {
+                    script =
+                        "tell application \"" + app_name + "\"\n"
+                        "  set p to player position\n"
+                        "  set np to p + (" + num_s + ")\n"
+                        "  if np < 0 then set np to 0\n"
+                        "  set player position to np\n"
+                        "end tell";
+                } else {
+                    script = "tell application \"" + app_name + "\" to set player position to " + num_s;
+                }
+                bool ok_as = false;
+                std::string aerr;
+                run_ns_applescript(script, &aerr, &ok_as);
+                if (cb) cb(ok_as, ok_as ? "" : (aerr.empty() ? "Seek failed." : aerr));
+                return;
+            }
+
+            if (!bid.empty() && !target_player.empty()) {
+                std::string js;
+                if (is_delta) {
+                    js = "(function(){var es=Array.prototype.slice.call(document.querySelectorAll('video,audio'));"
+                         "var v=es.find(function(x){return !x.paused&&x.readyState>0;})||es.find(function(x){return x.readyState>0;})||es[0];"
+                         "if(v){var t=Math.max(0,(v.currentTime||0)+(" + num_s + "));"
+                         "if(v.duration&&t>v.duration)t=v.duration;v.currentTime=t;return 'OK';}return '';})()";
+                } else {
+                    js = "(function(){var es=Array.prototype.slice.call(document.querySelectorAll('video,audio'));"
+                         "var v=es.find(function(x){return !x.paused&&x.readyState>0;})||es.find(function(x){return x.readyState>0;})||es[0];"
+                         "if(v){v.currentTime=" + num_s + ";return 'OK';}return '';})()";
+                }
+                std::string s;
+                if (bid == "com.apple.Safari") {
+                    s =
+                        "tell application \"Safari\"\n"
+                        "  if (count of windows) is 0 then return \"\"\n"
+                        "  set t to current tab of front window\n"
+                        "  set r to do JavaScript \"" + js + "\" in t\n"
+                        "  if r is missing value then return \"\"\n"
+                        "  return r as string\n"
+                        "end tell";
+                } else {
+                    std::string app = "Google Chrome";
+                    if (bid == "com.brave.Browser") app = "Brave Browser";
+                    else if (bid == "company.thebrowser.Browser") app = "Arc";
+                    else if (bid == "com.microsoft.edgemac") app = "Microsoft Edge";
+                    s =
+                        "tell application \"" + app + "\"\n"
+                        "  if (count of windows) is 0 then return \"\"\n"
+                        "  set t to active tab of front window\n"
+                        "  set r to execute t javascript \"" + js + "\"\n"
+                        "  if r is missing value then return \"\"\n"
+                        "  return r as string\n"
+                        "end tell";
+                }
+                bool ok_as = false;
+                std::string aerr;
+                std::string out = sanitize_single_line(run_ns_applescript(s, &aerr, &ok_as), false);
+                if (ok_as && out == "OK") {
+                    if (cb) cb(true, "");
+                    return;
+                }
+            }
+            if (cb) cb(false, "NO_PERMISSION_BROWSER");
         });
     }
 
@@ -1151,6 +1379,179 @@ public:
         });
     }
 
+    void send_gmail_attachment_async(
+        const std::string& from_email,
+        const std::string& app_password,
+        const std::string& to_email,
+        const std::string& subject,
+        const std::string& body,
+        const std::string& file_path,
+        std::function<void(bool ok, std::string err)> cb) override {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            std::string clean_from = sanitize_single_line(from_email, false);
+            std::string clean_pass = sanitize_single_line(app_password, true);
+            std::string clean_to = sanitize_single_line(to_email, true);
+            std::string clean_subj = sanitize_single_line(subject, false);
+            if (clean_from.empty() || clean_pass.empty() || clean_to.empty() || file_path.empty()) {
+                if (cb) cb(false, "Missing email details or file.");
+                return;
+            }
+            NSString* ns_path = [NSString stringWithUTF8String:file_path.c_str()];
+            NSData* fdata = ns_path ? [NSData dataWithContentsOfFile:ns_path] : nil;
+            if (!fdata) {
+                if (cb) cb(false, "Cannot read file.");
+                return;
+            }
+            std::string fname = ns_path.lastPathComponent ? ns_path.lastPathComponent.UTF8String : "attachment";
+            std::string safe_fname;
+            for (unsigned char ch : fname) {
+                if (ch >= 32 && ch < 127 && ch != '"' && ch != '\\') safe_fname.push_back(static_cast<char>(ch));
+                else if (ch >= 128) safe_fname.push_back('_');
+            }
+            if (safe_fname.empty()) safe_fname = "attachment";
+
+            std::string b64_file = base64_encode(static_cast<const uint8_t*>(fdata.bytes), fdata.length);
+            std::string boundary = "----PikoIslandBoundary" + generate_random_hex_token(8);
+
+            std::ostringstream mime;
+            mime << "From: <" << clean_from << ">\r\n"
+                 << "To: <" << clean_to << ">\r\n"
+                 << "Subject: " << clean_subj << "\r\n"
+                 << "MIME-Version: 1.0\r\n"
+                 << "Content-Type: multipart/mixed; boundary=\"" << boundary << "\"\r\n\r\n"
+                 << "--" << boundary << "\r\n"
+                 << "Content-Type: text/plain; charset=UTF-8\r\n\r\n"
+                 << body << "\r\n\r\n"
+                 << "--" << boundary << "\r\n"
+                 << "Content-Type: application/octet-stream; name=\"" << safe_fname << "\"\r\n"
+                 << "Content-Transfer-Encoding: base64\r\n"
+                 << "Content-Disposition: attachment; filename=\"" << safe_fname << "\"\r\n\r\n";
+            for (size_t off = 0; off < b64_file.size(); off += 76) {
+                mime << b64_file.substr(off, 76) << "\r\n";
+            }
+            mime << "--" << boundary << "--\r\n";
+            std::string mime_str = mime.str();
+
+            // Write credentials to a temp 0600 curl config file so password is never in argv
+            NSString* cfg_path = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:[NSString stringWithFormat:@"piko_smtp_%u.cfg", arc4random()]];
+            auto esc_cfg = [](const std::string& s) -> std::string {
+                std::string o;
+                for (char c : s) {
+                    if (c == '\\' || c == '"') o.push_back('\\');
+                    o.push_back(c);
+                }
+                return o;
+            };
+            std::string cfg_txt = "user = \"" + esc_cfg(clean_from + ":" + clean_pass) + "\"\n";
+            NSData* cfg_data = [NSData dataWithBytes:cfg_txt.data() length:cfg_txt.size()];
+            [[NSFileManager defaultManager] createFileAtPath:cfg_path
+                                                    contents:cfg_data
+                                                  attributes:@{NSFilePosixPermissions: @0600}];
+
+            NSPipe* in_pipe = [NSPipe pipe];
+            NSPipe* err_pipe = [NSPipe pipe];
+            NSTask* task = [[NSTask alloc] init];
+            task.launchPath = @"/usr/bin/curl";
+            task.arguments = @[
+                @"--silent", @"--show-error",
+                @"--url", @"smtps://smtp.gmail.com:465",
+                @"--ssl-reqd",
+                @"--config", cfg_path,
+                @"--mail-from", [NSString stringWithUTF8String:clean_from.c_str()],
+                @"--mail-rcpt", [NSString stringWithUTF8String:clean_to.c_str()],
+                @"--upload-file", @"-"
+            ];
+            task.standardInput = in_pipe;
+            task.standardError = err_pipe;
+
+            bool ok = false;
+            std::string err_msg;
+            @try {
+                [task launch];
+                NSFileHandle* wh = in_pipe.fileHandleForWriting;
+                NSData* mdata = [NSData dataWithBytes:mime_str.data() length:mime_str.size()];
+                [wh writeData:mdata];
+                [wh closeFile];
+                [task waitUntilExit];
+                ok = (task.terminationStatus == 0);
+                if (!ok) {
+                    NSData* ed = [err_pipe.fileHandleForReading readDataToEndOfFile];
+                    if (ed && ed.length > 0) {
+                        err_msg.assign(static_cast<const char*>(ed.bytes), ed.length);
+                        err_msg = sanitize_single_line(err_msg, false);
+                    }
+                }
+            } @catch (...) {
+                ok = false;
+                err_msg = "Failed to launch curl SMTP.";
+            }
+            [[NSFileManager defaultManager] removeItemAtPath:cfg_path error:nil];
+            if (cb) cb(ok, ok ? "" : (err_msg.empty() ? "SMTP send failed." : err_msg));
+        });
+    }
+
+    void upload_temp_file_async(
+        const std::string& file_path,
+        std::function<void(bool ok, std::string url, std::string err)> cb) override {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString* ns_path = [NSString stringWithUTF8String:file_path.c_str()];
+            NSDictionary* attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:ns_path error:nil];
+            if (!attrs) {
+                if (cb) cb(false, "", "File not accessible.");
+                return;
+            }
+            if (attrs.fileSize > 200ULL * 1024ULL * 1024ULL) {
+                if (cb) cb(false, "", "File exceeds 200 MB internet QR limit.");
+                return;
+            }
+            auto run_curl = [](NSArray<NSString*>* args, std::string& out) -> bool {
+                out.clear();
+                NSPipe* pipe = [NSPipe pipe];
+                NSTask* task = [[NSTask alloc] init];
+                task.launchPath = @"/usr/bin/curl";
+                task.arguments = args;
+                task.standardOutput = pipe;
+                @try {
+                    [task launch];
+                    NSData* d = [pipe.fileHandleForReading readDataToEndOfFile];
+                    [task waitUntilExit];
+                    if (d && d.length > 0) out.assign(static_cast<const char*>(d.bytes), d.length);
+                    return (task.terminationStatus == 0);
+                } @catch (...) {
+                    return false;
+                }
+            };
+            std::string out;
+            NSString* farg = [NSString stringWithFormat:@"fileToUpload=@\"%@\"", ns_path];
+            if (run_curl(@[@"-sS", @"-m", @"45", @"-F", @"reqtype=fileupload", @"-F", @"time=1h", @"-F", farg,
+                           @"https://litterbox.catbox.moe/resources/internals/api.php"], out)) {
+                std::string u = sanitize_single_line(out, true);
+                if (u.rfind("https://", 0) == 0 && u.size() > 12) {
+                    if (cb) cb(true, u, "");
+                    return;
+                }
+            }
+            NSString* farg2 = [NSString stringWithFormat:@"file=@\"%@\"", ns_path];
+            if (run_curl(@[@"-sS", @"-m", @"45", @"-F", farg2, @"https://tmpfiles.org/api/v1/upload"], out)) {
+                Json j;
+                if (Json::parse(out, j) && j.is_object()) {
+                    std::string u = j.get("data").get("url").as_string_or("");
+                    if (!u.empty()) {
+                        if (u.rfind("http://", 0) == 0) u.replace(0, 7, "https://");
+                        size_t host_pos = u.find("tmpfiles.org/");
+                        if (host_pos != std::string::npos && u.find("tmpfiles.org/dl/") == std::string::npos) {
+                            u.insert(host_pos + 13, "dl/");
+                        }
+                        if (cb) cb(true, u, "");
+                        return;
+                    }
+                }
+            }
+            if (cb) cb(false, "", "Temporary upload failed. Check internet connection.");
+        });
+    }
+
     void discover_most_used_apps_async(std::function<void(std::vector<AppEntry>)> cb) override {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             std::vector<AppEntry> found;
@@ -1250,6 +1651,34 @@ public:
                 cb(true, p.UTF8String, dn ? dn.UTF8String : p.lastPathComponent.UTF8String);
             } else {
                 cb(false, "", "");
+            }
+        });
+    }
+
+    void pick_file_async(std::function<void(bool ok, std::string path)> cb) override {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            picking_file_.store(true);
+            CGWindowLevel prev_level = panel_ ? panel_.level : (NSMainMenuWindowLevel + 4);
+            if (panel_) panel_.level = NSNormalWindowLevel;
+
+            NSOpenPanel* op = [NSOpenPanel openPanel];
+            op.canChooseFiles = YES;
+            op.canChooseDirectories = NO;
+            op.allowsMultipleSelection = NO;
+            op.treatsFilePackagesAsDirectories = NO;
+            [NSApp activateIgnoringOtherApps:YES];
+
+            NSModalResponse resp = [op runModal];
+            if (panel_) {
+                panel_.level = prev_level;
+                [panel_ orderFrontRegardless];
+            }
+            picking_file_.store(false);
+
+            if (resp == NSModalResponseOK && op.URL && op.URL.path) {
+                cb(true, op.URL.path.UTF8String);
+            } else {
+                cb(false, "");
             }
         });
     }
@@ -1727,6 +2156,7 @@ private:
 
         shadow_layer_ = [CALayer layer];
         shadow_layer_.masksToBounds = NO;
+        shadow_layer_.zPosition = -2.0;
         shadow_layer_.actions = no_implicit_actions();
         {
             CGColorRef sh_col = make_cg_color(Color::rgba(0, 0, 0, 1.0f));
@@ -1736,10 +2166,25 @@ private:
 
         glow_layer_ = [CALayer layer];
         glow_layer_.masksToBounds = NO;
+        glow_layer_.zPosition = -1.5;
         glow_layer_.actions = no_implicit_actions();
+
+        glass_view_ = [[NSVisualEffectView alloc] initWithFrame:view_.bounds];
+        glass_view_.autoresizingMask = NSViewNotSizable;
+        glass_view_.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+        glass_view_.state = NSVisualEffectStateActive;
+        glass_view_.material = NSVisualEffectMaterialHUDWindow;
+        glass_view_.wantsLayer = YES;
+        glass_view_.layer.masksToBounds = YES;
+        glass_view_.layer.zPosition = -1.0;
+        glass_view_.layer.actions = no_implicit_actions();
+        glass_mask_ = [CAShapeLayer layer];
+        glass_mask_.actions = no_implicit_actions();
+        [view_ addSubview:glass_view_];
 
         shell_layer_ = [CALayer layer];
         shell_layer_.masksToBounds = YES;
+        shell_layer_.zPosition = 0.0;
         shell_layer_.actions = no_implicit_actions();
 
         shell_mask_ = [CAShapeLayer layer];
@@ -1747,13 +2192,25 @@ private:
 
         grad_layer_ = [CAGradientLayer layer];
         grad_layer_.actions = no_implicit_actions();
-        CGColorRef g0 = make_cg_color(Color::rgba(8, 8, 10, 0.97f));
-        CGColorRef g1 = make_cg_color(Color::rgba(14, 15, 19, 0.97f));
+        CGColorRef g0 = make_cg_color(Color::rgba(36, 40, 62, 0.72f));
+        CGColorRef g1 = make_cg_color(Color::rgba(16, 19, 32, 0.78f));
         grad_layer_.colors = @[(__bridge id)g0, (__bridge id)g1];
         grad_layer_.startPoint = CGPointMake(0.5, 0.0);
         grad_layer_.endPoint = CGPointMake(0.5, 1.0);
         CGColorRelease(g0);
         CGColorRelease(g1);
+
+        sheen_layer_ = [CAGradientLayer layer];
+        sheen_layer_.actions = no_implicit_actions();
+        {
+            CGColorRef s0 = make_cg_color(Color::rgba(255, 255, 255, 0.22f));
+            CGColorRef s1 = make_cg_color(Color::rgba(255, 255, 255, 0.0f));
+            sheen_layer_.colors = @[(__bridge id)s0, (__bridge id)s1];
+            sheen_layer_.startPoint = CGPointMake(0.5, 0.0);
+            sheen_layer_.endPoint = CGPointMake(0.5, 1.0);
+            CGColorRelease(s0);
+            CGColorRelease(s1);
+        }
 
         eye_layer_ = [CALayer layer];
         eye_layer_.contentsGravity = kCAGravityResize;
@@ -1771,14 +2228,16 @@ private:
 
         border_shape_ = [CAShapeLayer layer];
         border_shape_.fillColor = nil;
-        border_shape_.lineWidth = 1.0;
+        border_shape_.lineWidth = 1.15;
         border_shape_.actions = no_implicit_actions();
 
         overlay_layer_ = [CALayer layer];
         overlay_layer_.contentsGravity = kCAGravityResize;
+        overlay_layer_.zPosition = 10.0;
         overlay_layer_.actions = no_implicit_actions();
 
         [shell_layer_ addSublayer:grad_layer_];
+        [shell_layer_ addSublayer:sheen_layer_];
         [shell_layer_ addSublayer:content_layer_];
         [shell_layer_ addSublayer:eye_layer_];
         [shell_layer_ addSublayer:drop_layer_];
@@ -1819,6 +2278,7 @@ private:
         if (sv.mode == IslandMode::Hidden || win_w < 1.0f || win_h < 1.0f) {
             shadow_layer_.hidden = YES;
             glow_layer_.hidden = YES;
+            if (glass_view_) glass_view_.hidden = YES;
             shell_layer_.hidden = YES;
             overlay_layer_.hidden = YES;
             [CATransaction commit];
@@ -1828,6 +2288,7 @@ private:
         if (!sv.use_gpu_shell) {
             shadow_layer_.hidden = YES;
             glow_layer_.hidden = YES;
+            if (glass_view_) glass_view_.hidden = YES;
             shell_layer_.hidden = YES;
             overlay_layer_.hidden = NO;
             overlay_layer_.frame = CGRectMake(0, 0, win_w, win_h);
@@ -1849,6 +2310,7 @@ private:
 
         overlay_layer_.hidden = YES;
         shadow_layer_.hidden = NO;
+        if (glass_view_) glass_view_.hidden = NO;
         shell_layer_.hidden = NO;
 
         auto snap_px = [&](float v) -> CGFloat {
@@ -1865,29 +2327,25 @@ private:
         CGRect pill_fr = CGRectMake(px, py, spw, sph);
         view_.targetPillRect = NSMakeRect((win_w - sv.target_w) * 0.5f, raw_py, sv.target_w, sv.target_h);
 
-        float sh_t = std::max(0.0f, std::min(1.0f, (sv.pill_h - 60.0f) / 40.0f));
-        if (sh_t <= 0.01f) {
-            shadow_layer_.hidden = YES;
-        } else {
-            shadow_layer_.hidden = NO;
-            shadow_layer_.frame = pill_fr;
-            if (std::fabs(last_sh_w_ - static_cast<float>(spw)) > 0.05f ||
-                std::fabs(last_sh_h_ - static_cast<float>(sph)) > 0.05f ||
-                std::fabs(last_sh_tl_ - sv.tl) > 0.05f ||
-                std::fabs(last_sh_br_ - sv.br) > 0.05f) {
-                CGPathRef sp = create_local_rounded_rect_path(
-                    CGRectMake(0, 0, spw, sph), sv.tl, sv.tr, sv.br, sv.bl);
-                shadow_layer_.shadowPath = sp;
-                CGPathRelease(sp);
-                last_sh_w_ = static_cast<float>(spw);
-                last_sh_h_ = static_cast<float>(sph);
-                last_sh_tl_ = sv.tl;
-                last_sh_br_ = sv.br;
-            }
-            shadow_layer_.shadowOpacity = sv.shadow_opacity * sh_t;
-            shadow_layer_.shadowRadius = 10.0 * sh_t;
-            shadow_layer_.shadowOffset = CGSizeMake(0.0, 4.0 * sh_t);
+        float sh_t = std::max(0.32f, std::min(1.0f, (sv.pill_h - 20.0f) / 60.0f));
+        shadow_layer_.hidden = NO;
+        shadow_layer_.frame = pill_fr;
+        if (std::fabs(last_sh_w_ - static_cast<float>(spw)) > 0.05f ||
+            std::fabs(last_sh_h_ - static_cast<float>(sph)) > 0.05f ||
+            std::fabs(last_sh_tl_ - sv.tl) > 0.05f ||
+            std::fabs(last_sh_br_ - sv.br) > 0.05f) {
+            CGPathRef sp = create_local_rounded_rect_path(
+                CGRectMake(0, 0, spw, sph), sv.tl, sv.tr, sv.br, sv.bl);
+            shadow_layer_.shadowPath = sp;
+            CGPathRelease(sp);
+            last_sh_w_ = static_cast<float>(spw);
+            last_sh_h_ = static_cast<float>(sph);
+            last_sh_tl_ = sv.tl;
+            last_sh_br_ = sv.br;
         }
+        shadow_layer_.shadowOpacity = sv.shadow_opacity * sh_t;
+        shadow_layer_.shadowRadius = 10.0 * sh_t;
+        shadow_layer_.shadowOffset = CGSizeMake(0.0, 4.0 * sh_t);
 
         if (sv.glow_a > 0.01f) {
             glow_layer_.hidden = NO;
@@ -1935,7 +2393,25 @@ private:
         }
         shell_layer_.frame = pill_fr;
         grad_layer_.frame = CGRectMake(0, 0, spw, sph);
-        uint32_t border_rgba = pack_rgba32(sv.border_col);
+        sheen_layer_.frame = CGRectMake(0, 0, spw, std::max(10.0, static_cast<double>(sph) * 0.46));
+        int want_light = (sv.shell_top.r > 0.55f) ? 1 : 0;
+        if (want_light != last_glass_light_) {
+            last_glass_light_ = want_light;
+            if (glass_view_) {
+                glass_view_.appearance = [NSAppearance appearanceNamed:(want_light ? NSAppearanceNameVibrantLight : NSAppearanceNameVibrantDark)];
+                glass_view_.material = want_light ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
+            }
+            CGColorRef s0 = make_cg_color(Color::rgba(255, 255, 255, want_light ? 0.24f : 0.10f));
+            CGColorRef s1 = make_cg_color(Color::rgba(255, 255, 255, 0.0f));
+            sheen_layer_.colors = @[(__bridge id)s0, (__bridge id)s1];
+            CGColorRelease(s0);
+            CGColorRelease(s1);
+        }
+        if (glass_view_) {
+            glass_view_.frame = pill_fr;
+        }
+        Color rim_col = Color::lerp(sv.border_col, Color::rgba(255, 255, 255, want_light ? 0.85f : 0.56f), 0.38f);
+        uint32_t border_rgba = pack_rgba32(rim_col);
         bool sym = (std::fabs(sv.tl - sv.br) < 0.5f);
         if (sym) {
             shell_layer_.mask = nil;
@@ -1946,19 +2422,33 @@ private:
             shell_layer_.maskedCorners =
                 (kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
                  kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner);
+            if (glass_view_) {
+                glass_view_.layer.mask = nil;
+                glass_view_.layer.cornerRadius = sv.br;
+                if (@available(macOS 10.15, *)) {
+                    glass_view_.layer.cornerCurve = kCACornerCurveContinuous;
+                }
+                glass_view_.layer.maskedCorners = shell_layer_.maskedCorners;
+            }
             if (border_rgba != last_border_rgba_ || border_shape_.hidden == NO) {
-                CGColorRef bc = make_cg_color(sv.border_col);
+                CGColorRef bc = make_cg_color(rim_col);
                 shell_layer_.borderColor = bc;
                 CGColorRelease(bc);
                 last_border_rgba_ = border_rgba;
             }
-            shell_layer_.borderWidth = 1.0;
+            shell_layer_.borderWidth = 1.15;
             border_shape_.hidden = YES;
         } else {
             CGPathRef mp = create_local_rounded_rect_path(
                 CGRectMake(0, 0, spw, sph), sv.tl, sv.tr, sv.br, sv.bl);
             shell_mask_.frame = CGRectMake(0, 0, spw, sph);
             shell_mask_.path = mp;
+            if (glass_view_) {
+                glass_mask_.frame = CGRectMake(0, 0, spw, sph);
+                glass_mask_.path = mp;
+                glass_view_.layer.mask = glass_mask_;
+                glass_view_.layer.cornerRadius = 0.0;
+            }
             CGPathRelease(mp);
             shell_layer_.mask = shell_mask_;
             shell_layer_.cornerRadius = 0.0;
@@ -1975,7 +2465,7 @@ private:
             border_shape_.path = bp;
             CGPathRelease(bp);
             if (border_rgba != last_border_rgba_ || border_shape_.hidden == YES) {
-                CGColorRef bc = make_cg_color(sv.border_col);
+                CGColorRef bc = make_cg_color(rim_col);
                 border_shape_.strokeColor = bc;
                 CGColorRelease(bc);
                 last_border_rgba_ = border_rgba;
@@ -2007,13 +2497,14 @@ private:
             content_layer_.frame = CGRectMake(snap_px((static_cast<float>(spw) - tw) * 0.5f),
                                               snap_px(static_cast<float>(sph) - th), tw, th);
         } else {
-            float fit = std::max(0.50f, std::min(1.0f, std::min(sv.pill_w / std::max(1.0f, tw),
-                                                                sv.pill_h / std::max(1.0f, th))));
-            CGFloat dw = snap_px(tw * fit);
-            CGFloat dh = snap_px(th * fit);
+            float zoom = (sv.mode == IslandMode::Expanded && sv.content_fade < 0.999f)
+                             ? (0.94f + 0.06f * sv.content_fade)
+                             : 1.0f;
+            CGFloat dw = snap_px(tw * zoom);
+            CGFloat dh = snap_px(th * zoom);
             content_layer_.frame = CGRectMake(snap_px(static_cast<float>(spw - dw) * 0.5f), 0.0, dw, dh);
         }
-        float c_op = (sv.mode == IslandMode::DropTarget) ? 0.0f : sv.content_fade;
+        float c_op = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert) ? 0.0f : sv.content_fade;
         content_layer_.opacity = c_op;
         content_layer_.hidden = (c_op <= 0.005f || !content_layer_.contents);
 
@@ -2041,13 +2532,14 @@ private:
         eye_layer_.opacity = sv.eye_fade;
         eye_layer_.hidden = (sv.eye_fade <= 0.005f || !eye_layer_.contents);
 
-        // Drop target sublayer
+        // Drop target / mail alert sublayer
         float dw = sv.target_w;
         float dh = sv.target_h;
-        if (sv.mode == IslandMode::DropTarget && win_w >= dw - 0.5f && win_h >= dh - 0.5f) {
+        bool is_transient = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert);
+        if (is_transient && win_w >= dw - 0.5f && win_h >= dh - 0.5f) {
             bool drop_size_changed = (std::fabs(drop_surf_.pt_w - dw) > 0.5f ||
                                       std::fabs(drop_surf_.pt_h - dh) > 0.5f);
-            if (drop_dirty_ || !drop_layer_.contents || drop_size_changed) {
+            if (drop_dirty_ || !drop_layer_.contents || drop_size_changed || sv.mode == IslandMode::MailAlert) {
                 float off_x = (win_w - dw) * 0.5f;
                 float off_y = sv.shadow_pad * 0.25f;
                 if (off_y + dh > win_h - 2.0f) off_y = std::max(0.0f, win_h - dh - 2.0f);
@@ -2062,7 +2554,7 @@ private:
             }
         }
         drop_layer_.frame = CGRectMake((sv.pill_w - dw) * 0.5f, 0.0, dw, dh);
-        float d_op = (sv.mode == IslandMode::DropTarget) ? sv.content_fade : 0.0f;
+        float d_op = is_transient ? sv.content_fade : 0.0f;
         drop_layer_.opacity = d_op;
         drop_layer_.hidden = (d_op <= 0.005f || !drop_layer_.contents);
 
@@ -2073,7 +2565,7 @@ private:
         EventHotKeyID hkid {};
         if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, nullptr,
                               sizeof(hkid), nullptr, &hkid) == noErr) {
-            if (self && self->ctrl_) {
+            if (self && self->ctrl_ && !self->ctrl_->is_recording_hotkey()) {
                 HotkeyId id = static_cast<HotkeyId>(hkid.id);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     self->ctrl_->on_hotkey(id);
@@ -2133,9 +2625,12 @@ private:
     CFTimeInterval last_tick_time_ = 0.0;
     CALayer* shadow_layer_ = nil;
     CALayer* glow_layer_ = nil;
+    NSVisualEffectView* glass_view_ = nil;
+    CAShapeLayer* glass_mask_ = nil;
     CALayer* shell_layer_ = nil;
     CAShapeLayer* shell_mask_ = nil;
     CAGradientLayer* grad_layer_ = nil;
+    CAGradientLayer* sheen_layer_ = nil;
     CALayer* eye_layer_ = nil;
     CALayer* content_layer_ = nil;
     CALayer* drop_layer_ = nil;
@@ -2155,6 +2650,7 @@ private:
     uint32_t last_shell_top_rgba_ = 0;
     uint32_t last_shell_bot_rgba_ = 0;
     uint32_t last_border_rgba_ = 0;
+    int last_glass_light_ = -1;
     float last_sh_w_ = 0.0f;
     float last_sh_h_ = 0.0f;
     float last_sh_tl_ = 0.0f;
@@ -2165,7 +2661,6 @@ private:
     std::mutex media_mu_;
     std::string last_player_;
     std::string last_bundle_id_;
-    NSData* sound_data_[8] = {};
     EventHandlerRef event_handler_ref_ = nullptr;
     std::vector<EventHotKeyRef> hotkey_refs_;
     bool hotkey_ok_[6] = {false, false, false, false, false, false};
@@ -2174,6 +2669,10 @@ private:
     std::atomic<bool> online_{true};
     nw_path_monitor_t path_monitor_ = nil;
     dispatch_queue_t net_queue_ = nil;
+    uint64_t prev_cpu_total_ = 0;
+    uint64_t prev_cpu_busy_ = 0;
+    bool has_prev_cpu_ = false;
+    int last_cpu_pct_ = 0;
 };
 
 } // namespace piko
@@ -2390,9 +2889,43 @@ private:
 
 - (void)keyDown:(NSEvent*)event {
     if (!self.controller) return;
+    unsigned short kc = event.keyCode;
+    if (self.controller->is_recording_hotkey()) {
+        if (kc == 53) { self.controller->on_key_special(3, false); return; }
+        uint32_t mods = 0;
+        if (event.modifierFlags & NSEventModifierFlagControl) mods |= piko::kModCtrl;
+        if (event.modifierFlags & NSEventModifierFlagOption) mods |= piko::kModAlt;
+        if (event.modifierFlags & NSEventModifierFlagShift) mods |= piko::kModShift;
+        if (event.modifierFlags & NSEventModifierFlagCommand) mods |= piko::kModSuper;
+        uint32_t key_code = 0;
+        if (kc == 49) key_code = 0x20;
+        else if (kc == 122) key_code = 0x70;
+        else if (kc == 120) key_code = 0x71;
+        else if (kc == 99) key_code = 0x72;
+        else if (kc == 118) key_code = 0x73;
+        else if (kc == 96) key_code = 0x74;
+        else if (kc == 97) key_code = 0x75;
+        else if (kc == 98) key_code = 0x76;
+        else if (kc == 100) key_code = 0x77;
+        else if (kc == 101) key_code = 0x78;
+        else if (kc == 109) key_code = 0x79;
+        else if (kc == 103) key_code = 0x7A;
+        else if (kc == 111) key_code = 0x7B;
+        else {
+            NSString* raw = event.charactersIgnoringModifiers;
+            if (raw && raw.length > 0) {
+                unichar ch = [raw characterAtIndex:0];
+                if (ch >= 'a' && ch <= 'z') key_code = static_cast<uint32_t>(ch - 'a' + 'A');
+                else if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) key_code = static_cast<uint32_t>(ch);
+            }
+        }
+        if (key_code != 0) {
+            self.controller->on_hotkey_record_key(mods, key_code);
+        }
+        return;
+    }
     BOOL cmd = (event.modifierFlags & NSEventModifierFlagCommand) != 0;
     BOOL ctrl = (event.modifierFlags & NSEventModifierFlagControl) != 0;
-    unsigned short kc = event.keyCode;
     if (kc == 51) { self.controller->on_key_special(1, cmd || ctrl); return; } // Backspace
     if (kc == 36 || kc == 76) { self.controller->on_key_special(2, cmd || ctrl); return; } // Enter
     if (kc == 53) { self.controller->on_key_special(3, cmd || ctrl); return; } // Escape

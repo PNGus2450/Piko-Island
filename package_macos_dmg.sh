@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_PATH="$ROOT_DIR/build/PikoIsland.app"
 STAGE_DIR="$ROOT_DIR/build/dmg_stage"
-DMG_OUT="$ROOT_DIR/build/PikoIsland-4.0.0-macOS.dmg"
+DMG_OUT="$ROOT_DIR/build/PikoIsland-5.0-macOS.dmg"
 
 if [ ! -d "$APP_PATH" ]; then
     echo "Error: $APP_PATH not found. Run ./build_macos.sh first."

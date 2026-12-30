@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #include "../src/core/app.hpp"
+#include "../src/core/qrcode.hpp"
 #include "../src/core/ui_draw.hpp"
 #include "../src/platform/macos/cg_canvas.hpp"
 
@@ -242,12 +243,10 @@ int main(int argc, char* argv[]) {
         base.current_minute_of_day = 9 * 60 + 41;
         base.settings.language = piko::Language::TR;
         base.settings.language_chosen = true;
-        base.settings.surface_theme = piko::SurfaceTheme::Black;
-        base.settings.home_look = piko::HomeLook::Clock;
-        base.settings.use_custom_accent = false;
+        base.settings.home_look = piko::HomeLook::SwissRail;
         base.settings.idle_scale_x_mode = 0;
         base.settings.apps_max_count = 8;
-        for (int i = 0; i < 11; ++i) base.settings.tab_order[i] = i;
+        for (int i = 0; i < 10; ++i) base.settings.tab_order[i] = piko::kDefaultTabOrder[i];
         for (int i = 0; i < 12; ++i) base.settings.tab_scale_mode[i] = 1;
         base.apps = {
             {"/Applications/Safari.app", "Safari", 12, 5, 1000, true, false, false},
@@ -297,9 +296,8 @@ int main(int argc, char* argv[]) {
             piko::AppState sh = base;
             sh.mode = piko::IslandMode::Expanded;
             sh.active_tab = piko::ExpandedTab::Home;
-            sh.settings.home_look = piko::HomeLook::Horizon;
-            sh.settings.accent_theme = piko::AccentTheme::Ocean;
-            bench_state_frames("Horizon (Ocean)", sh);
+            sh.settings.home_look = piko::HomeLook::SwissRail;
+            bench_state_frames("Split (Monochrome)", sh);
 
             piko::AppState sm = base;
             sm.mode = piko::IslandMode::Expanded;
@@ -357,27 +355,22 @@ int main(int argc, char* argv[]) {
             s.mood = piko::MascotMood::Happy;
             render_state_png(s, dir + "/v4_home_clock_dark.png", false);
             s.active_tab = piko::ExpandedTab::Settings;
-            s.settings_tab = piko::SettingsTab::Theme;
-            s.settings.home_look = piko::HomeLook::Bento;
-            s.settings.accent_theme = piko::AccentTheme::Amethyst;
+            s.settings_tab = piko::SettingsTab::Layout;
+            s.settings.home_look = piko::HomeLook::Monolith;
             render_state_png(s, dir + "/v4_home_looks_picker.png", false);
 
             s.active_tab = piko::ExpandedTab::Home;
-            s.settings.home_look = piko::HomeLook::Zen;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
+            s.settings.home_look = piko::HomeLook::Monolith;
             render_state_png(s, dir + "/v4_home_zen.png", false);
 
-            s.settings.home_look = piko::HomeLook::Bento;
-            s.settings.accent_theme = piko::AccentTheme::Emerald;
+            s.settings.home_look = piko::HomeLook::Studio;
             render_state_png(s, dir + "/v4_home_bento.png", false);
 
-            s.settings.home_look = piko::HomeLook::Analog;
-            s.settings.accent_theme = piko::AccentTheme::Rose;
+            s.settings.home_look = piko::HomeLook::Orbit;
             s.current_second = 22;
             render_state_png(s, dir + "/v4_home_analog.png", false);
 
-            s.settings.home_look = piko::HomeLook::Horizon;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
+            s.settings.home_look = piko::HomeLook::Cinema;
             render_state_png(s, dir + "/v4_home_horizon.png", false);
         }
         {
@@ -447,10 +440,17 @@ int main(int argc, char* argv[]) {
             s.mode = piko::IslandMode::Expanded;
             s.active_tab = piko::ExpandedTab::Tray;
             s.drop_flash_ttl = 0.6;
-            s.tray_files = {
-                {"/tmp/Proje", "Proje", "DIR", 0, true, 12},
-                {"/tmp/sunum.pdf", "sunum.pdf", "PDF", 544768, false, -1},
-            };
+            s.tray.has_file = true;
+            s.tray.file_path = "/tmp/sunum.pdf";
+            s.tray.file_name = "sunum.pdf";
+            s.tray.ext = "PDF";
+            s.tray.size_bytes = 544768;
+            s.tray.mode = piko::TrayShareMode::QrPhone;
+            s.tray.qr_active = true;
+            s.tray.qr_url = "http://192.168.1.42:54321/d/abc123/sunum.pdf";
+            auto qr_p = piko::encode_qr_text(s.tray.qr_url);
+            s.tray.qr_size = qr_p.size;
+            s.tray.qr_modules = std::move(qr_p.modules);
             render_state_png(s, dir + "/v3_tray_folder.png", true);
         }
         {
@@ -495,18 +495,16 @@ int main(int argc, char* argv[]) {
             piko::AppState s = base;
             s.mode = piko::IslandMode::Expanded;
             s.active_tab = piko::ExpandedTab::Home;
-            s.settings.home_look = piko::HomeLook::Horizon;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
+            s.settings.home_look = piko::HomeLook::SwissRail;
             s.mood = piko::MascotMood::Happy;
             render_state_png(s, dir + "/v5_home_horizon_ocean.png", false);
 
-            s.settings.accent_theme = piko::AccentTheme::Amethyst;
             s.focus.running = true;
             render_state_png(s, dir + "/v5_home_horizon_amethyst.png", false);
 
             s.focus.running = false;
             s.active_tab = piko::ExpandedTab::Settings;
-            s.settings_tab = piko::SettingsTab::Theme;
+            s.settings_tab = piko::SettingsTab::Layout;
             render_state_png(s, dir + "/v5_home_looks_v5.png", false);
 
             s.active_tab = piko::ExpandedTab::Music;
@@ -517,8 +515,8 @@ int main(int argc, char* argv[]) {
 
             s.media.control_error.clear();
             s.active_tab = piko::ExpandedTab::Piko;
-            s.settings.ai_model = "gemini-4-hydrogen";
-            s.chat.active_model_label = "3.5-lite";
+            s.settings.ai_model = "gemini-3.5-flash-lite";
+            s.chat.active_model_label = "3.5 Flash-Lite";
             s.chat.messages = {
                 {true, "Piko Island 2.2.0 güncellemesinde neler yenilendi, detaylıca açıklar mısın?", ""},
                 {false, "1) Genişletilmiş Pencere ve Yeni Ufuk Arayüzü:\nArtık açılan panel 700 × 248 px boyutunda ve iki parçalı parlayan ufuk çizgisi, cam medya kartı ve 8 uygulamalı yüzen alt rıhtım (dock) ile geliyor.\n\n2) Hydrogen 4 ve Akışlı Yanıt (SSE):\nVarsayılan olarak gemini-4-hydrogen kullanılıyor; geçici yoğunlukta 3.5-lite yedek devreye giriyor ancak ayarlı modelin değişmiyor.\n\n3) Tam Kaydırılabilir Piko Sohbeti:\nUzun yanıtlar artık aşağıya doğru kesintisiz kaydırılabilir, sağ tarafta orantılı kaydırma çubuğu yer alır ve ok/trackpad ile rahatça okunur.", ""},
@@ -535,7 +533,7 @@ int main(int argc, char* argv[]) {
             s.active_tab = piko::ExpandedTab::Settings;
             s.settings_tab = piko::SettingsTab::PikoAI;
             s.settings.api_key = "AIzaV5PreviewExample";
-            s.settings.ai_model = "gemini-4-hydrogen";
+            s.settings.ai_model = "gemini-3.5-flash-lite";
             s.ai_test_ok = true;
             s.ai_test_status = "Bağlantı başarılı!";
             render_state_png(s, dir + "/v5_settings_ai_v5.png", false);
@@ -583,8 +581,7 @@ int main(int argc, char* argv[]) {
             render_state_png(s, dir + "/v5_mail_empty.png", false);
 
             s.active_tab = piko::ExpandedTab::Home;
-            s.settings.home_look = piko::HomeLook::Horizon;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
+            s.settings.home_look = piko::HomeLook::SwissRail;
             render_state_png(s, dir + "/v5_home_horizon_ocean.png", false);
         }
 
@@ -596,29 +593,26 @@ int main(int argc, char* argv[]) {
             render_state_png(s, dir + "/v6_weather_5day.png", false);
 
             s.active_tab = piko::ExpandedTab::Settings;
-            s.settings_tab = piko::SettingsTab::Theme;
-            s.settings.use_custom_accent = true;
-            s.settings.custom_accent_hue = 0.55f;
-            s.settings.custom_accent_rgb = 0x38BDF8u;
+            s.settings_tab = piko::SettingsTab::Layout;
             render_state_png(s, dir + "/v6_home_looks_spectrum.png", false);
 
             s.active_tab = piko::ExpandedTab::Home;
-            s.settings.home_look = piko::HomeLook::Pulse;
+            s.settings.home_look = piko::HomeLook::Ribbon;
             render_state_png(s, dir + "/v6_home_pulse.png", false);
 
-            s.settings.home_look = piko::HomeLook::Atmosphere;
+            s.settings.home_look = piko::HomeLook::Monolith;
             render_state_png(s, dir + "/v6_home_atmosphere.png", false);
 
-            s.settings.home_look = piko::HomeLook::Terminal;
+            s.settings.home_look = piko::HomeLook::Cinema;
             render_state_png(s, dir + "/v6_home_terminal.png", false);
 
-            s.settings.home_look = piko::HomeLook::SplitDeck;
+            s.settings.home_look = piko::HomeLook::Orbit;
             render_state_png(s, dir + "/v6_home_splitdeck.png", false);
 
             s.active_tab = piko::ExpandedTab::Music;
             render_state_png(s, dir + "/v6_music_v3.png", false);
 
-            s.active_tab = piko::ExpandedTab::Modes;
+            s.active_tab = piko::ExpandedTab::Settings;
             render_state_png(s, dir + "/v6_modes_3cards.png", false);
 
             s.active_tab = piko::ExpandedTab::Mail;
@@ -656,6 +650,7 @@ int main(int argc, char* argv[]) {
 
             s.is_online = true;
             s.active_tab = piko::ExpandedTab::Home;
+            s.settings.top_offset_px = 0;
             s.settings.top_offset_mode = 0;
             render_state_png(s, dir + "/v6_top_0px_flat.png", false);
 
@@ -707,23 +702,17 @@ int main(int argc, char* argv[]) {
                 {false, "4 arka plan teması (Siyah, Koyu Gri, Krem Kum, Beyaz), 24 görünüm (12 Klasik + 12 Neon) ve her sekme için bağımsız boyut ayarı eklendi.", ""},
             };
 
-            // 1-2: Settings > Theme (Black Classic & DarkGray Neon scrolled)
+            // 1-2: Settings > Layout
             s.active_tab = piko::ExpandedTab::Settings;
-            s.settings_tab = piko::SettingsTab::Theme;
-            s.settings.surface_theme = piko::SurfaceTheme::Black;
-            s.settings.home_look = piko::HomeLook::Horizon;
-            s.settings.home_look_neon = false;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
+            s.settings_tab = piko::SettingsTab::Layout;
+            s.settings.home_look = piko::HomeLook::SwissRail;
             render_state_png(s, dir + "/v7_01_settings_theme_dark.png", false);
 
-            s.settings.surface_theme = piko::SurfaceTheme::DarkGray;
-            s.settings.home_look_neon = true;
-            s.home_looks_scroll_y = 260.0f;
-            render_state_png(s, dir + "/v7_02_settings_theme_neon_scrolled.png", false);
+            s.home_looks_scroll_y = 60.0f;
+            render_state_png(s, dir + "/v7_02_settings_theme_glass_scrolled.png", false);
             s.home_looks_scroll_y = 0.0f;
 
             // 3: Settings > Size (12-tab independent 4-scale grid + compact Width/Height)
-            s.settings.surface_theme = piko::SurfaceTheme::Black;
             s.settings_tab = piko::SettingsTab::Size;
             render_state_png(s, dir + "/v7_03_settings_size_12tabs.png", false);
 
@@ -733,53 +722,42 @@ int main(int argc, char* argv[]) {
             std::swap(s.settings.tab_order[0], s.settings.tab_order[1]);
             render_state_png(s, dir + "/v7_04_settings_apps_16.png", false);
 
-            for (int i = 0; i < 11; ++i) s.settings.tab_order[i] = i;
+            for (int i = 0; i < 10; ++i) s.settings.tab_order[i] = piko::kDefaultTabOrder[i];
             s.active_tab = piko::ExpandedTab::Apps;
             render_state_png(s, dir + "/v7_05_apps_16_grid.png", false);
 
-            // 6: Minimalist Music (dark)
+            // 6: Minimalist Music
             s.active_tab = piko::ExpandedTab::Music;
             render_state_png(s, dir + "/v7_06_music_minimal_dark.png", false);
 
-            // 7-10: Neon Home looks (Horizon, Dials, Terminal, SplitDeck)
+            // 7-10: Glass Home looks (Split, Monolith, Cinema, Orbit)
             s.active_tab = piko::ExpandedTab::Home;
-            s.settings.home_look_neon = true;
-            s.settings.home_look = piko::HomeLook::Horizon;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
-            render_state_png(s, dir + "/v7_07_home_horizon_neon.png", false);
+            s.settings.home_look = piko::HomeLook::SwissRail;
+            render_state_png(s, dir + "/v7_07_home_horizon_glass.png", false);
 
-            s.settings.home_look = piko::HomeLook::Dials;
-            s.settings.accent_theme = piko::AccentTheme::Amethyst;
-            render_state_png(s, dir + "/v7_08_home_dials_neon.png", false);
+            s.settings.home_look = piko::HomeLook::Monolith;
+            render_state_png(s, dir + "/v7_08_home_dials_glass.png", false);
 
-            s.settings.home_look = piko::HomeLook::Terminal;
-            s.settings.accent_theme = piko::AccentTheme::Emerald;
-            render_state_png(s, dir + "/v7_09_home_terminal_neon.png", false);
+            s.settings.home_look = piko::HomeLook::Cinema;
+            render_state_png(s, dir + "/v7_09_home_terminal_glass.png", false);
 
-            s.settings.home_look = piko::HomeLook::SplitDeck;
-            s.settings.accent_theme = piko::AccentTheme::Rose;
-            render_state_png(s, dir + "/v7_10_home_splitdeck_neon.png", false);
+            s.settings.home_look = piko::HomeLook::Orbit;
+            render_state_png(s, dir + "/v7_10_home_splitdeck_glass.png", false);
 
-            // 11-13: WarmSand light surface
-            s.settings.surface_theme = piko::SurfaceTheme::WarmSand;
-            s.settings.home_look_neon = false;
-            s.settings.home_look = piko::HomeLook::Horizon;
-            s.settings.accent_theme = piko::AccentTheme::Ocean;
+            // 11-16: Monochrome Glass Tabs
+            s.settings.home_look = piko::HomeLook::Studio;
             render_state_png(s, dir + "/v7_11_warmsand_horizon.png", false);
 
             s.active_tab = piko::ExpandedTab::Music;
             render_state_png(s, dir + "/v7_12_warmsand_music.png", false);
 
             s.active_tab = piko::ExpandedTab::Settings;
-            s.settings_tab = piko::SettingsTab::Theme;
+            s.settings_tab = piko::SettingsTab::Layout;
             render_state_png(s, dir + "/v7_13_warmsand_settings_theme.png", false);
 
-            // 14-16: White light surface (Horizon Neon, Mail, Piko AI)
-            s.settings.surface_theme = piko::SurfaceTheme::White;
             s.active_tab = piko::ExpandedTab::Home;
-            s.settings.home_look_neon = true;
-            s.settings.home_look = piko::HomeLook::Horizon;
-            render_state_png(s, dir + "/v7_14_white_horizon_neon.png", false);
+            s.settings.home_look = piko::HomeLook::SwissRail;
+            render_state_png(s, dir + "/v7_14_white_horizon_glass.png", false);
 
             s.active_tab = piko::ExpandedTab::Mail;
             render_state_png(s, dir + "/v7_15_white_mail.png", false);
@@ -846,13 +824,15 @@ int main(int argc, char* argv[]) {
             vs.settings.language = piko::Language::TR;
             render_state_png(vs, dir + "/v8_03_settings_general_tr_flag.png", false);
 
+            vs.settings.top_offset_px = 32;
             vs.settings.top_offset_mode = 4;
             render_state_png(vs, dir + "/v9_13_settings_general_top_offset_32.png", false);
+            vs.settings.top_offset_px = 2;
             vs.settings.top_offset_mode = 1;
 
-            // 4-6: Default Theme, Size, Apps matching the 5 user screenshots
+            // 4-6: Default Layout, Size, Apps
             vs.settings.language = piko::Language::EN;
-            vs.settings_tab = piko::SettingsTab::Theme;
+            vs.settings_tab = piko::SettingsTab::Layout;
             render_state_png(vs, dir + "/v8_04_settings_theme_default.png", false);
 
             vs.settings_tab = piko::SettingsTab::Size;
@@ -861,14 +841,14 @@ int main(int argc, char* argv[]) {
             vs.settings_tab = piko::SettingsTab::Apps;
             render_state_png(vs, dir + "/v8_06_settings_apps_default.png", false);
 
-            // 7-8: Home Horizon & SplitDeck with active media (NO equalizer bars)
+            // 7-8: Home Split & Orbit with active media (NO equalizer bars)
             vs.active_tab = piko::ExpandedTab::Home;
-            vs.settings.home_look = piko::HomeLook::Horizon;
+            vs.settings.home_look = piko::HomeLook::SwissRail;
             render_state_png(vs, dir + "/v8_07_home_horizon_default_no_eq.png", false);
 
-            vs.settings.home_look = piko::HomeLook::SplitDeck;
+            vs.settings.home_look = piko::HomeLook::Orbit;
             render_state_png(vs, dir + "/v8_08_home_splitdeck_no_eq.png", false);
-            vs.settings.home_look = piko::HomeLook::Horizon;
+            vs.settings.home_look = piko::HomeLook::SwissRail;
 
             // 9-14: CJK, Cyrillic, German UI coverage
             vs.settings.language = piko::Language::JA;
@@ -893,7 +873,7 @@ int main(int argc, char* argv[]) {
             render_state_png(vs, dir + "/v8_13_lang_ru_mail.png", false);
 
             vs.settings.language = piko::Language::DE;
-            vs.active_tab = piko::ExpandedTab::Modes;
+            vs.active_tab = piko::ExpandedTab::Settings;
             render_state_png(vs, dir + "/v8_14_lang_de_modes.png", false);
 
             // 15: Mid-morph tab transition Piko 975x438 starting from 800x320 (DO NOT snap value = target)
@@ -911,8 +891,7 @@ int main(int argc, char* argv[]) {
                 render_raw_state_png(ms, dir + "/v8_15_tab_morph_mid_grow.png", false);
             }
 
-            // 16: WarmSand light onboarding
-            vs.settings.surface_theme = piko::SurfaceTheme::WarmSand;
+            // 16: Onboarding preview
             vs.settings.language_chosen = false;
             vs.settings.language = piko::Language::EN;
             vs.show_language_onboarding = true;
@@ -1017,21 +996,16 @@ int main(int argc, char* argv[]) {
                 render_state_png(it2, dir + "/v9_12_idle_timer_2x.png", false);
             }
 
-            // 7-8: Cleaned Home Horizon (standard & Neon)
+            // 7: Cleaned Home Split Glass
             v9.active_tab = piko::ExpandedTab::Home;
-            v9.settings.home_look = piko::HomeLook::Horizon;
-            v9.settings.home_look_neon = false;
+            v9.settings.home_look = piko::HomeLook::SwissRail;
             v9.settings.language = piko::Language::TR;
             v9.mail.configured = true;
             v9.mail.today_unread = 7;
             v9.weather.summary = "6° Açık";
             render_state_png(v9, dir + "/v9_07_horizon_cleaned_no_screenai_no_bar.png", false);
 
-            v9.settings.home_look_neon = true;
-            render_state_png(v9, dir + "/v9_08_horizon_neon_cleaned.png", false);
-
-            // 9: WarmSand light theme Piko multi-chat
-            v9.settings.surface_theme = piko::SurfaceTheme::WarmSand;
+            // 9: Monochrome Piko multi-chat
             v9.settings.language = piko::Language::EN;
             v9.active_tab = piko::ExpandedTab::Piko;
             v9.chat_sessions = {s1, s2, s3};

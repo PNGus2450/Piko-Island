@@ -73,21 +73,11 @@ std::string unprotect_secret(const std::string& stored) {
 
 std::string default_model_name(AiProvider p) {
     switch (p) {
-        case AiProvider::Gemini: return "gemini-4-hydrogen";
+        case AiProvider::Gemini: return "gemini-3.5-flash-lite";
         case AiProvider::OpenAI: return "gpt-4o-mini";
         case AiProvider::Anthropic: return "claude-sonnet-4-20250514";
     }
-    return "gemini-4-hydrogen";
-}
-
-bool is_deprecated_gemini_model(const std::string& m) {
-    return m.empty() ||
-           m == "gemini-2.5-flash" ||
-           m == "gemini-2.0-flash" ||
-           m == "gemini-2.0-flash-lite" ||
-           m == "gemini-1.5-flash" ||
-           m == "gemini-1.5-pro" ||
-           m == "gemini-4-argon";
+    return "gemini-3.5-flash-lite";
 }
 
 } // namespace
@@ -230,24 +220,25 @@ std::string generate_random_hex_token(size_t bytes) {
     return out;
 }
 
-void sanitize_tab_order(int order[11]) {
-    bool seen[11] = {};
-    int valid[11] = {};
+void sanitize_tab_order(int order[10]) {
+    bool seen[12] = {};
+    int valid[10] = {};
     int count = 0;
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < 10; ++i) {
         int v = order[i];
-        if (v >= 0 && v < 11 && !seen[v]) {
+        if (v >= 0 && v < 11 && v != static_cast<int>(ExpandedTab::Modes) && !seen[v]) {
             seen[v] = true;
             valid[count++] = v;
         }
     }
-    for (int v = 0; v < 11 && count < 11; ++v) {
+    for (int i = 0; i < 10 && count < 10; ++i) {
+        int v = kDefaultTabOrder[i];
         if (!seen[v]) {
             seen[v] = true;
             valid[count++] = v;
         }
     }
-    for (int i = 0; i < 11; ++i) {
+    for (int i = 0; i < 10; ++i) {
         order[i] = valid[i];
     }
 }
@@ -268,7 +259,8 @@ Settings load_settings(const std::string& config_dir) {
     if (!Json::parse(raw, j) || !j.is_object()) {
         return s;
     }
-    s.sound_enabled = j.get("sound_enabled").as_bool(s.sound_enabled);
+    // App sounds removed completely
+    s.sound_enabled = false;
     s.quiet_mode = j.get("quiet_mode").as_bool(s.quiet_mode);
     s.hide_in_games = j.get("hide_in_games").as_bool(s.hide_in_games);
     s.hover_to_expand = j.get("hover_to_expand").as_bool(s.hover_to_expand);
@@ -281,32 +273,78 @@ Settings load_settings(const std::string& config_dir) {
 
     int cfg_ver = j.get("config_version").as_int(1);
     if (cfg_ver < 5 && j.get("hover_to_expand").is_null()) s.hover_to_expand = false;
-    bool has_top = !j.get("top_offset_mode").is_null();
-    int raw_top = j.get("top_offset_mode").as_int(s.top_offset_mode);
-    if (has_top && cfg_ver < 3) {
-        if (raw_top == 1) raw_top = 2;
-        else if (raw_top == 2) raw_top = 3;
+    if (!j.get("top_offset_px").is_null()) {
+        s.top_offset_px = std::max(0, std::min(32, j.get("top_offset_px").as_int(2)));
+        s.top_offset_mode = (s.top_offset_px == 0) ? 0 : (s.top_offset_px <= 3 ? 1 : (s.top_offset_px <= 8 ? 2 : (s.top_offset_px <= 18 ? 3 : 4)));
+    } else {
+        bool has_top = !j.get("top_offset_mode").is_null();
+        int raw_top = j.get("top_offset_mode").as_int(s.top_offset_mode);
+        if (has_top && cfg_ver < 3) {
+            if (raw_top == 1) raw_top = 2;
+            else if (raw_top == 2) raw_top = 3;
+        }
+        s.top_offset_mode = std::max(0, std::min(4, raw_top));
+        static constexpr int kLegacyTopPx[5] = {0, 2, 6, 12, 32};
+        s.top_offset_px = kLegacyTopPx[s.top_offset_mode];
     }
-    s.top_offset_mode = std::max(0, std::min(4, raw_top));
 
     if (cfg_ver < 5 && j.get("idle_scale_x_mode").is_null()) s.idle_scale_x_mode = 0;
     s.idle_scale_x_mode = std::max(0, std::min(2, j.get("idle_scale_x_mode").as_int(s.idle_scale_x_mode)));
-    s.idle_scale_y_mode = std::max(0, std::min(2, j.get("idle_scale_y_mode").as_int(s.idle_scale_y_mode)));
-    s.surface_theme = static_cast<SurfaceTheme>(std::max(0, std::min(3, j.get("surface_theme").as_int(cfg_ver < 5 ? 0 : static_cast<int>(s.surface_theme)))));
-    s.home_look = static_cast<HomeLook>(std::max(0, std::min(11, j.get("home_look").as_int(cfg_ver < 5 ? 0 : static_cast<int>(s.home_look)))));
-    s.home_look_neon = j.get("home_look_neon").as_bool(false);
+    int raw_idle_y = std::max(0, std::min(2, j.get("idle_scale_y_mode").as_int(s.idle_scale_y_mode)));
+    if (cfg_ver < 7) {
+        // v7 replaced 1.5x with 1.15x (0:1x, 1:1.15x, 2:1.25x); preserve old 1.25x (1) & clamp old 1.5x (2) -> 2 (1.25x)
+        raw_idle_y = (raw_idle_y == 0) ? 0 : 2;
+    }
+    s.idle_scale_y_mode = raw_idle_y;
+    int raw_look = j.get("home_look").as_int(cfg_ver < 5 ? 0 : static_cast<int>(s.home_look));
+    if (cfg_ver < 6) {
+        switch (raw_look) {
+            case 0: raw_look = static_cast<int>(HomeLook::SwissRail); break;
+            case 1: raw_look = static_cast<int>(HomeLook::Monolith); break;
+            case 3: raw_look = static_cast<int>(HomeLook::Studio); break;
+            case 7: raw_look = static_cast<int>(HomeLook::Ribbon); break;
+            case 11: raw_look = static_cast<int>(HomeLook::Cinema); break;
+            case 14: raw_look = static_cast<int>(HomeLook::Orbit); break;
+            default: raw_look = static_cast<int>(HomeLook::SwissRail); break;
+        }
+    }
+    s.home_look = static_cast<HomeLook>(std::max(0, std::min(kHomeLookCount - 1, raw_look)));
+    // Standard unified brushed-titanium glass look
+    s.glass_theme = GlassTheme::Titanium;
+    s.hw_show_island = j.get("hw_show_island").as_bool(s.hw_show_island);
+    s.hw_show_cpu_usage = j.get("hw_show_cpu_usage").as_bool(s.hw_show_cpu_usage);
+    s.hw_show_cpu_temp = false;
+    s.hw_show_gpu_usage = j.get("hw_show_gpu_usage").as_bool(s.hw_show_gpu_usage);
+    s.hw_show_gpu_temp = j.get("hw_show_gpu_temp").as_bool(s.hw_show_gpu_temp);
+    s.hw_on_left = j.get("hw_on_left").as_bool(s.hw_on_left);
     s.apps_max_count = sanitize_apps_max_count(j.get("apps_max_count").as_int(cfg_ver < 5 ? 8 : s.apps_max_count));
 
     const Json& to_v = j.get("tab_order");
     if (to_v.is_array()) {
         const auto& arr = to_v.as_array();
-        for (size_t i = 0; i < 11 && i < arr.size(); ++i) {
-            s.tab_order[i] = arr[i].as_int(static_cast<int>(i));
+        int out_i = 0;
+        for (size_t i = 0; i < arr.size() && out_i < 10; ++i) {
+            int v = arr[i].as_int(-1);
+            if (v >= 0 && v < 11 && v != static_cast<int>(ExpandedTab::Modes)) {
+                s.tab_order[out_i++] = v;
+            }
         }
+        while (out_i < 10) s.tab_order[out_i++] = -1;
     } else if (cfg_ver < 5) {
-        for (int i = 0; i < 11; ++i) s.tab_order[i] = i;
+        for (int i = 0; i < 10; ++i) s.tab_order[i] = kDefaultTabOrder[i];
     }
     sanitize_tab_order(s.tab_order);
+
+    const Json& hk_v = j.get("hotkeys");
+    if (hk_v.is_array()) {
+        const auto& arr = hk_v.as_array();
+        for (size_t i = 0; i < 5 && i < arr.size(); ++i) {
+            if (arr[i].is_object()) {
+                s.hotkeys[i].mods = static_cast<uint32_t>(std::max(0, arr[i].get("mods").as_int(0)));
+                s.hotkeys[i].vk = static_cast<uint32_t>(std::max(0, arr[i].get("vk").as_int(0)));
+            }
+        }
+    }
 
     auto map_legacy_expanded = [](int old_m) -> int {
         if (old_m <= 0) return 1;
@@ -337,24 +375,9 @@ Settings load_settings(const std::string& config_dir) {
     } else if (ts_v.is_array()) {
         const auto& arr = ts_v.as_array();
         for (size_t i = 0; i < 12 && i < arr.size(); ++i) {
-            s.tab_scale_mode[i] = std::max(0, std::min(3, arr[i].as_int(s.tab_scale_mode[i])));
+            s.tab_scale_mode[i] = std::max(0, std::min(4, arr[i].as_int(s.tab_scale_mode[i])));
         }
     }
-
-    s.accent_theme = static_cast<AccentTheme>(std::max(0, std::min(4, j.get("accent_theme").as_int(0))));
-    s.use_custom_accent = j.get("use_custom_accent").as_bool(cfg_ver < 5 ? false : s.use_custom_accent);
-    const Json& rgb_v = j.get("custom_accent_rgb");
-    if (rgb_v.is_string()) {
-        std::string hx = rgb_v.as_string_or("");
-        if (!hx.empty() && hx[0] == '#') hx.erase(0, 1);
-        if (hx.size() == 6) {
-            unsigned long val = std::strtoul(hx.c_str(), nullptr, 16);
-            s.custom_accent_rgb = static_cast<uint32_t>(val & 0xFFFFFFul);
-        }
-    } else if (!rgb_v.is_null()) {
-        s.custom_accent_rgb = static_cast<uint32_t>(rgb_v.as_int64(s.custom_accent_rgb)) & 0xFFFFFFu;
-    }
-    s.custom_accent_hue = std::max(0.0f, std::min(1.0f, static_cast<float>(j.get("custom_accent_hue").as_number(s.custom_accent_hue))));
 
     std::string prov = j.get("ai_provider").as_string_or("gemini");
     if (prov == "openai") s.ai_provider = AiProvider::OpenAI;
@@ -367,7 +390,7 @@ Settings load_settings(const std::string& config_dir) {
         s.ai_provider = AiProvider::Gemini;
         s.ai_model = default_model_name(AiProvider::Gemini);
     }
-    if (s.ai_provider == AiProvider::Gemini && is_deprecated_gemini_model(s.ai_model)) {
+    if (s.ai_provider == AiProvider::Gemini) {
         s.ai_model = default_model_name(AiProvider::Gemini);
     }
 
@@ -379,8 +402,8 @@ Settings load_settings(const std::string& config_dir) {
 
 bool save_settings(const std::string& config_dir, const Settings& s) {
     Json j = Json::object();
-    j["config_version"] = 5;
-    j["sound_enabled"] = s.sound_enabled;
+    j["config_version"] = 7;
+    j["sound_enabled"] = false;
     j["quiet_mode"] = s.quiet_mode;
     j["hide_in_games"] = s.hide_in_games;
     j["hover_to_expand"] = s.hover_to_expand;
@@ -389,31 +412,41 @@ bool save_settings(const std::string& config_dir, const Settings& s) {
     j["language"] = language_code(s.language);
     j["language_chosen"] = s.language_chosen;
     j["top_offset_mode"] = s.top_offset_mode;
+    j["top_offset_px"] = std::max(0, std::min(32, s.top_offset_px));
     j["idle_scale_x_mode"] = s.idle_scale_x_mode;
     j["idle_scale_y_mode"] = s.idle_scale_y_mode;
-    j["surface_theme"] = static_cast<int>(s.surface_theme);
     j["home_look"] = static_cast<int>(s.home_look);
-    j["home_look_neon"] = s.home_look_neon;
+    j["glass_theme"] = static_cast<int>(GlassTheme::Titanium);
+    j["hw_show_island"] = s.hw_show_island;
+    j["hw_show_cpu_usage"] = s.hw_show_cpu_usage;
+    j["hw_show_cpu_temp"] = false;
+    j["hw_show_gpu_usage"] = s.hw_show_gpu_usage;
+    j["hw_show_gpu_temp"] = s.hw_show_gpu_temp;
+    j["hw_on_left"] = s.hw_on_left;
     j["apps_max_count"] = sanitize_apps_max_count(s.apps_max_count);
     {
         Json ord = Json::array();
-        int copy_ord[11];
-        for (int i = 0; i < 11; ++i) copy_ord[i] = s.tab_order[i];
+        int copy_ord[10];
+        for (int i = 0; i < 10; ++i) copy_ord[i] = s.tab_order[i];
         sanitize_tab_order(copy_ord);
-        for (int i = 0; i < 11; ++i) ord.push_back(copy_ord[i]);
+        for (int i = 0; i < 10; ++i) ord.push_back(copy_ord[i]);
         j["tab_order"] = std::move(ord);
     }
     {
+        Json hks = Json::array();
+        for (int i = 0; i < 5; ++i) {
+            Json o = Json::object();
+            o["mods"] = static_cast<int>(s.hotkeys[i].mods);
+            o["vk"] = static_cast<int>(s.hotkeys[i].vk);
+            hks.push_back(std::move(o));
+        }
+        j["hotkeys"] = std::move(hks);
+    }
+    {
         Json ts = Json::array();
-        for (int i = 0; i < 12; ++i) ts.push_back(std::max(0, std::min(3, s.tab_scale_mode[i])));
+        for (int i = 0; i < 12; ++i) ts.push_back(std::max(0, std::min(4, s.tab_scale_mode[i])));
         j["tab_scale_mode"] = std::move(ts);
     }
-    j["accent_theme"] = static_cast<int>(s.accent_theme);
-    j["use_custom_accent"] = s.use_custom_accent;
-    char hex_buf[16];
-    std::snprintf(hex_buf, sizeof(hex_buf), "#%06X", static_cast<unsigned int>(s.custom_accent_rgb & 0xFFFFFFu));
-    j["custom_accent_rgb"] = std::string(hex_buf);
-    j["custom_accent_hue"] = static_cast<double>(s.custom_accent_hue);
 
     const char* prov_str = "gemini";
     if (s.ai_provider == AiProvider::OpenAI) prov_str = "openai";

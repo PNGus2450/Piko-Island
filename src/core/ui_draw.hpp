@@ -11,7 +11,9 @@ struct DrawMetrics {
     float chat_max_scroll = 0.0f;
     float mail_max_scroll = 0.0f;
     float home_looks_max_scroll = 0.0f;
-    Rect accent_spectrum_rect {};
+    bool has_dock_pill = false;
+    float dock_pill_x = 0.0f;
+    float dock_pill_w = 0.0f;
 };
 
 struct ShellVisuals {
@@ -30,6 +32,15 @@ struct ShellVisuals {
     float expanded_h = 248.0f;
     float idle_w = 86.0f;
     float idle_h = 26.0f;
+    bool split_music_bubble = false;
+    float split_main_x = 0.0f;
+    float split_main_w = 86.0f;
+    float split_gap = 8.0f;
+    float split_music_x = 0.0f;
+    float split_bubble_d = 26.0f;
+    bool hw_pill_visible = false;
+    float hw_pill_x = 0.0f;
+    float hw_pill_w = 0.0f;
     float env_w = 86.0f;
     float env_h = 26.0f;
     float top_off = 6.0f;
@@ -39,8 +50,8 @@ struct ShellVisuals {
     Color border_col {};
     Color glow_col {};
     Color accent_col {};
-    Color shell_top = Color::rgba(8, 8, 10, 0.97f);
-    Color shell_bot = Color::rgba(14, 15, 19, 0.97f);
+    Color shell_top = Color::rgba(28, 28, 30, 0.72f);
+    Color shell_bot = Color::rgba(10, 10, 11, 0.84f);
     float shadow_opacity = 0.48f;
     float glow_a = 0.0f;
     bool use_accent_glow = false;
@@ -56,8 +67,7 @@ void draw_eye_disc(
     bool eyes_closed,
     Point eye_offset,
     double anim_time_sec,
-    bool draw_disc = true,
-    SurfaceTheme surface = SurfaceTheme::Black);
+    bool draw_disc = true);
 
 ShellVisuals compute_shell_visuals(
     const AppState& s,
@@ -84,6 +94,12 @@ void draw_island_drop_content(
     Canvas& c,
     const AppState& s,
     Rect drop_pill,
+    std::vector<HitRegion>* out_hits);
+
+void draw_island_mail_alert_content(
+    Canvas& c,
+    const AppState& s,
+    Rect alert_pill,
     std::vector<HitRegion>* out_hits);
 
 void draw_island(

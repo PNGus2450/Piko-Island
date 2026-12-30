@@ -15,7 +15,7 @@ bool write_text_file(const std::string& path, const std::string& content, bool r
 bool remove_file_if_exists(const std::string& path);
 std::string generate_random_hex_token(size_t bytes = 16);
 
-void sanitize_tab_order(int order[11]);
+void sanitize_tab_order(int order[10]);
 int sanitize_apps_max_count(int n);
 
 Settings load_settings(const std::string& config_dir);

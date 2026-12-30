@@ -17,6 +17,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(PIKO_CORE_SOURCES
     src/core/config.cpp
+    src/core/file_share.cpp
     src/core/i18n.cpp
     src/core/ipc.cpp
     src/core/app.cpp
@@ -85,6 +86,8 @@ elseif(WIN32)
     target_link_libraries(piko-island PRIVATE
         piko_core
         d2d1
+        d3d11
+        dxgi
         dwrite
         windowscodecs
         winhttp
@@ -99,6 +102,9 @@ elseif(WIN32)
         crypt32
         comdlg32
     )
+    if(MINGW)
+        target_link_libraries(piko-island PRIVATE uuid)
+    endif()
     if(MSVC)
         target_compile_options(piko-island PRIVATE /utf-8)
         target_compile_definitions(piko-island PRIVATE _CRT_SECURE_NO_WARNINGS)

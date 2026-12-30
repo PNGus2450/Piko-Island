@@ -43,9 +43,27 @@ public:
     virtual void media_command(
         const std::string& cmd,
         std::function<void(bool ok, std::string err)> cb = nullptr) = 0; // "prev", "playpause", "next"
+    virtual void media_seek(
+        double position_sec,
+        std::function<void(bool ok, std::string err)> cb = nullptr) = 0;
+    virtual void media_seek_delta(
+        double delta_sec,
+        std::function<void(bool ok, std::string err)> cb = nullptr) = 0;
     virtual void query_media_async(bool request_permission, std::function<void(MediaInfo)> cb) = 0;
     virtual bool media_control_trusted() const = 0;
     virtual void request_media_control_permission() = 0;
+
+    virtual bool get_system_volume(float& out_level, bool& out_muted) {
+        (void)out_level;
+        (void)out_muted;
+        return false;
+    }
+    virtual void set_system_volume(float level) {
+        (void)level;
+    }
+    virtual void set_system_mute(bool muted) {
+        (void)muted;
+    }
 
     virtual void http_get_async(
         const std::string& url,
@@ -69,9 +87,42 @@ public:
         const std::string& email,
         const std::string& app_password,
         std::function<void(GmailFetchResult)> cb) = 0;
+    virtual void send_gmail_attachment_async(
+        const std::string& from_email,
+        const std::string& app_password,
+        const std::string& to_email,
+        const std::string& subject,
+        const std::string& body,
+        const std::string& file_path,
+        std::function<void(bool ok, std::string err)> cb) = 0;
+
+    virtual void start_gmail_idle_watcher(
+        const std::string& email,
+        const std::string& app_password,
+        std::function<void(std::string raw_fetch)> on_new_mail) {
+        (void)email; (void)app_password; (void)on_new_mail;
+    }
+    virtual void stop_gmail_idle_watcher() {}
+
+    virtual void upload_temp_file_async(
+        const std::string& file_path,
+        std::function<void(bool ok, std::string url, std::string err)> cb) {
+        (void)file_path;
+        if (cb) cb(false, "", "Not supported on this platform");
+    }
+
+    virtual void update_hotkeys(const HotkeyBinding bindings[5]) {
+        (void)bindings;
+    }
+
+    virtual bool poll_hwinfo_stats(HardwareStats& out) {
+        (void)out;
+        return false;
+    }
 
     virtual void discover_most_used_apps_async(std::function<void(std::vector<AppEntry>)> cb) = 0;
     virtual void pick_application_async(std::function<void(bool ok, std::string path, std::string name)> cb) = 0;
+    virtual void pick_file_async(std::function<void(bool ok, std::string path)> cb) = 0;
     virtual void launch_application(const std::string& path) = 0;
 
     // If screen_pt.x < -9000, capture frontmost non-Piko window.

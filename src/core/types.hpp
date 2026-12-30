@@ -60,6 +60,7 @@ enum class IslandMode {
     Tucked,
     Idle,
     DropTarget,
+    MailAlert,
     QuickMenu,
     Expanded
 };
@@ -80,34 +81,24 @@ enum class ExpandedTab {
 };
 
 enum class HomeLook {
-    Clock = 0,
-    CompactApps = 1,
-    Dials = 2,
-    AllApps = 3,
-    Zen = 4,
-    Bento = 5,
-    Analog = 6,
-    Horizon = 7,
-    Pulse = 8,
-    Atmosphere = 9,
-    Terminal = 10,
-    SplitDeck = 11
+    SwissRail = 0,
+    Monolith = 1,
+    Studio = 2,
+    Ribbon = 3,
+    Cinema = 4,
+    Orbit = 5
 };
+inline constexpr int kHomeLookCount = 6;
 
-enum class AccentTheme {
-    Midnight = 0,
-    Ocean = 1,
-    Amethyst = 2,
-    Emerald = 3,
-    Rose = 4
-};
-
-enum class SurfaceTheme {
+enum class GlassTheme {
     Black = 0,
-    DarkGray = 1,
-    WarmSand = 2,
-    White = 3
+    White = 1,
+    Cream = 2,
+    Titanium = 3,
+    Midnight = 4,
+    Sage = 5
 };
+inline constexpr int kGlassThemeCount = 6;
 
 enum class MascotMood {
     Idle,
@@ -126,12 +117,13 @@ enum class MascotMood {
 
 enum class SettingsTab {
     General = 0,
-    Theme = 1,
+    Layout = 1,
     Size = 2,
     Apps = 3,
     PikoAI = 4,
     Gmail = 5,
-    Shortcuts = 6
+    Shortcuts = 6,
+    Hardware = 7
 };
 
 enum class SoundKind {
@@ -170,6 +162,17 @@ enum class HotkeyId {
     ToggleStopwatch = 3,
     AskScreen = 4,
     ToggleHide = 5
+};
+
+inline constexpr uint32_t kModCtrl  = 1u << 0;
+inline constexpr uint32_t kModAlt   = 1u << 1; // Option on macOS
+inline constexpr uint32_t kModShift = 1u << 2;
+inline constexpr uint32_t kModSuper = 1u << 3; // Win / Cmd
+
+struct HotkeyBinding {
+    uint32_t mods = 0; // 0 = platform default
+    uint32_t vk = 0;   // Win32 VK code ('A'..'Z', '0'..'9', 0x20=Space, 0x70..0x7B=F1..F12)
+    bool is_default() const { return mods == 0 && vk == 0; }
 };
 
 struct Spring {
@@ -304,13 +307,33 @@ struct ClipItem {
     int64_t created_epoch = 0;
 };
 
-struct TrayFileItem {
-    std::string path;
-    std::string name;
+enum class TrayShareMode {
+    QrPhone = 0,
+    Email = 1
+};
+
+struct TrayShareState {
+    bool has_file = false;
+    std::string file_path;
+    std::string file_name;
     std::string ext;
     uint64_t size_bytes = 0;
-    bool is_directory = false;
-    int item_count = -1;
+    TrayShareMode mode = TrayShareMode::QrPhone;
+
+    bool qr_internet_mode = false;
+    bool qr_uploading = false;
+    bool qr_active = false;
+    std::string qr_url;
+    std::string qr_internet_url;
+    int qr_size = 0;
+    std::vector<uint8_t> qr_modules;
+    int qr_downloads = 0;
+    std::string qr_error;
+
+    std::string email_to;
+    bool email_sending = false;
+    bool email_sent_ok = false;
+    std::string email_status;
 };
 
 struct CalendarEvent {
@@ -340,6 +363,7 @@ struct PikoChatContext {
     std::string error;
     std::vector<ChatMessage> messages;
     float scroll_y = 0.0f;
+    float visual_scroll_y = 0.0f;
     float max_scroll_y = 0.0f;
     bool auto_scroll_bottom = true;
     std::string active_model_label;
@@ -383,36 +407,58 @@ struct MailSummary {
     std::string checked_at;
     std::string error;
     float scroll_y = 0.0f;
+    float visual_scroll_y = 0.0f;
     float max_scroll_y = 0.0f;
 };
 
-inline constexpr int kDefaultTabOrder[11] = {5, 2, 4, 1, 3, 0, 9, 10, 6, 7, 8};
+inline constexpr int kDockReorderableCount = 10;
+inline constexpr int kDefaultTabOrder[10] = {2, 4, 1, 3, 9, 0, 10, 6, 7, 8};
+
+struct HardwareStats {
+    bool hwinfo_connected = false;
+    bool native_active = false;
+    bool hwinfo_active = false;
+    bool has_cpu_usage = false;
+    bool has_cpu_temp = false;
+    bool has_gpu_usage = false;
+    bool has_gpu_temp = false;
+    int cpu_usage_pct = 0;
+    int cpu_temp_c = 0;
+    int gpu_usage_pct = 0;
+    int gpu_temp_c = 0;
+    std::string cpu_sensor_name;
+    std::string gpu_sensor_name;
+    std::string gpu_name;
+};
 
 struct Settings {
-    bool sound_enabled = true;
+    bool sound_enabled = false;
     bool quiet_mode = false;
-    bool hide_in_games = false;
+    bool hide_in_games = true;
     bool hover_to_expand = true;
     bool weather_enabled = true;
-    bool launch_at_login = false;
+    bool launch_at_login = true;
     Language language = Language::EN;
     bool language_chosen = false;
-    int top_offset_mode = 1;     // 0: 0px flat-top, 1: 2px macOS oval, 2: 6px oval, 3: 12px oval, 4: 32px macOS Notch oval
-    int idle_scale_x_mode = 2;   // 0: 1x, 1: 1.5x, 2: 2x
-    int idle_scale_y_mode = 0;   // 0: 1x, 1: 1.5x, 2: 2x
-    SurfaceTheme surface_theme = SurfaceTheme::DarkGray;
-    HomeLook home_look = HomeLook::Horizon;
-    bool home_look_neon = false;
+    int top_offset_mode = 1;     // legacy compatibility (derived from top_offset_px)
+    int top_offset_px = 2;       // 0..32 px smooth slider
+    int idle_scale_x_mode = 1;   // 0: 1x, 1: 1.5x, 2: 2x
+    int idle_scale_y_mode = 1;   // 0: 1x, 1: 1.15x, 2: 1.25x
+    HomeLook home_look = HomeLook::SwissRail;
+    GlassTheme glass_theme = GlassTheme::Titanium;
+    bool hw_show_island = true;
+    bool hw_show_cpu_usage = true;
+    bool hw_show_cpu_temp = false;
+    bool hw_show_gpu_usage = true;
+    bool hw_show_gpu_temp = true;
+    bool hw_on_left = true;
     int apps_max_count = 12; // 8, 12, or 16
-    int tab_order[11] = {5, 2, 4, 1, 3, 0, 9, 10, 6, 7, 8};
-    int tab_scale_mode[12] = {1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1}; // 0: 0.75x, 1: 1x, 2: 1.25x, 3: 1.50x
-    AccentTheme accent_theme = AccentTheme::Midnight;
-    bool use_custom_accent = true;
-    uint32_t custom_accent_rgb = 0x2F25FA;
-    float custom_accent_hue = 0.674f;
+    int tab_order[10] = {2, 4, 1, 3, 9, 0, 10, 6, 7, 8};
+    int tab_scale_mode[12] = {1, 1, 1, 2, 1, 1, 1, 1, 1, 4, 1, 1}; // 0: 0.75x, 1: 1x, 2: 1.25x, 3: 1.50x, 4: 1.15x
+    HotkeyBinding hotkeys[5] = {}; // indices 0..4 => HotkeyId 1..5
     AiProvider ai_provider = AiProvider::Gemini;
     std::string api_key;
-    std::string ai_model = "gemini-4-hydrogen";
+    std::string ai_model = "gemini-3.5-flash-lite";
     std::string gmail_email;
     std::string gmail_app_password;
     std::string weather_city = "Adana";
@@ -434,8 +480,9 @@ enum class HitAction {
     QuitApp,
     SelectTab,
     SelectHomeLook,
-    SelectSurfaceTheme,
-    SelectAccentTheme,
+    SelectGlassTheme,
+    ToggleHwSetting,
+    OpenHardwareSettings,
     PokeMascot,
     LaunchApp,
     TogglePinApp,
@@ -448,6 +495,9 @@ enum class HitAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaSeekBack,
+    MediaSeekForward,
+    MediaSeekTo,
     MediaRequestPermission,
     MediaRequestAccessibility,
     OpenAutomationSettings,
@@ -470,10 +520,14 @@ enum class HitAction {
     ClearClips,
     ScrollClipsLeft,
     ScrollClipsRight,
-    RevealTrayFile,
-    RemoveTrayFile,
+    TrayPickFile,
+    TraySetMode,
+    TrayToggleQr,
+    TraySetQrNetworkMode,
+    TrayCopyQrUrl,
+    TrayEditEmailTo,
+    TraySendEmail,
     ClearTray,
-    CopyTrayPaths,
     SelectCalendarDay,
     ShiftCalendarWeek,
     ToggleCalendarView,
@@ -485,6 +539,8 @@ enum class HitAction {
     OpenMailUrl,
     OpenMailMessage,
     OpenMailFilter,
+    OpenMailAlert,
+    DismissMailAlert,
     NewMailUrl,
     OpenGmailSettings,
     OpenAppPasswordUrl,
@@ -496,13 +552,19 @@ enum class HitAction {
     SettingsTabSelect,
     ToggleSettingBool,
     SelectTopOffset,
+    TopOffsetSliderTrack,
+    ToggleLangDropdown,
+    ToggleSizeDropdown,
+    ToggleDockReorder,
+    StartRecordHotkey,
+    ConfirmHotkeyYes,
+    ConfirmHotkeyNo,
     SelectTabScale,
     SelectIdleScaleX,
     SelectIdleScaleY,
     SelectAppsMaxCount,
     MoveTabOrder,
     ResetTabOrder,
-    PickAccentSpectrum,
     OpenWeatherSettings,
     SelectLanguage,
     SelectAiProvider,
@@ -512,10 +574,14 @@ enum class HitAction {
     TestAiSettings,
     OpenAiKeyUrl,
     EditAiModel,
-    SelectAiModelPreset,
     EditWeatherCity,
     SelectChatSession,
-    CloseChatSession
+    CloseChatSession,
+    MediaSeekTrack,
+    VolumeSliderTrack,
+    VolumeToggleMute,
+    SplitMusicBubble,
+    DockReorderSlot
 };
 
 struct HitRegion {

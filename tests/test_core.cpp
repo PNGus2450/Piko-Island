@@ -2,10 +2,13 @@
 #include "../src/core/base64.hpp"
 #include "../src/core/canvas.hpp"
 #include "../src/core/config.hpp"
+#include "../src/core/file_share.hpp"
+#include "../src/core/hwinfo_parser.hpp"
 #include "../src/core/i18n.hpp"
 #include "../src/core/ipc.hpp"
 #include "../src/core/json.hpp"
 #include "../src/core/platform.hpp"
+#include "../src/core/qrcode.hpp"
 #include "../src/core/sound_gen.hpp"
 #include "../src/core/ui_draw.hpp"
 
@@ -101,6 +104,20 @@ public:
         last_media_cmd = c;
         if (cb) cb(media_cmd_ok, media_cmd_err);
     }
+    double last_seek_pos = -1.0;
+    double last_seek_delta = 0.0;
+    void media_seek(
+        double pos,
+        std::function<void(bool ok, std::string err)> cb = nullptr) override {
+        last_seek_pos = pos;
+        if (cb) cb(true, "");
+    }
+    void media_seek_delta(
+        double delta,
+        std::function<void(bool ok, std::string err)> cb = nullptr) override {
+        last_seek_delta = delta;
+        if (cb) cb(true, "");
+    }
     void query_media_async(bool, std::function<void(piko::MediaInfo)> cb) override {
         cb(next_media_poll);
     }
@@ -151,9 +168,15 @@ public:
     std::string last_gmail_email;
     std::string last_gmail_pass;
     std::string last_opened_url;
+    bool use_custom_gmail = false;
+    piko::GmailFetchResult custom_gmail_result;
     void fetch_gmail_counts_async(const std::string& em, const std::string& pw, std::function<void(piko::GmailFetchResult)> cb) override {
         last_gmail_email = piko::sanitize_single_line(em, false);
         last_gmail_pass = piko::sanitize_single_line(pw, true);
+        if (use_custom_gmail) {
+            cb(custom_gmail_result);
+            return;
+        }
         piko::GmailFetchResult res;
         res.ok = true;
         res.unread_count = 42;
@@ -174,6 +197,45 @@ public:
         }
         cb(std::move(res));
     }
+    std::string last_sent_email_to;
+    std::string last_sent_file_path;
+    bool mock_email_ok = true;
+    void send_gmail_attachment_async(
+        const std::string&,
+        const std::string&,
+        const std::string& to_email,
+        const std::string&,
+        const std::string&,
+        const std::string& file_path,
+        std::function<void(bool ok, std::string err)> cb) override {
+        last_sent_email_to = to_email;
+        last_sent_file_path = file_path;
+        if (cb) cb(mock_email_ok, mock_email_ok ? "" : "mock_smtp_err");
+    }
+    int idle_watcher_starts = 0;
+    int idle_watcher_stops = 0;
+    std::function<void(std::string)> idle_watcher_cb;
+    void start_gmail_idle_watcher(const std::string&, const std::string&, std::function<void(std::string)> on_new_mail) override {
+        ++idle_watcher_starts;
+        idle_watcher_cb = std::move(on_new_mail);
+    }
+    void stop_gmail_idle_watcher() override {
+        ++idle_watcher_stops;
+        idle_watcher_cb = nullptr;
+    }
+    std::string last_uploaded_file;
+    void upload_temp_file_async(
+        const std::string& file_path,
+        std::function<void(bool ok, std::string url, std::string err)> cb) override {
+        last_uploaded_file = file_path;
+        if (cb) cb(true, "https://litter.catbox.moe/mock123.txt", "");
+    }
+    int update_hotkeys_calls = 0;
+    piko::HotkeyBinding last_hotkeys[5];
+    void update_hotkeys(const piko::HotkeyBinding bindings[5]) override {
+        ++update_hotkeys_calls;
+        for (int i = 0; i < 5; ++i) last_hotkeys[i] = bindings[i];
+    }
     void discover_most_used_apps_async(std::function<void(std::vector<piko::AppEntry>)> cb) override {
         std::vector<piko::AppEntry> demo;
         demo.push_back(piko::AppEntry{"/Applications/Safari.app", "Safari", 0, 8, 1000, false, false, false});
@@ -182,6 +244,11 @@ public:
     }
     void pick_application_async(std::function<void(bool, std::string, std::string)> cb) override {
         cb(false, "", "");
+    }
+    std::string mock_picked_file;
+    void pick_file_async(std::function<void(bool, std::string)> cb) override {
+        if (!mock_picked_file.empty()) cb(true, mock_picked_file);
+        else cb(false, "");
     }
     void launch_application(const std::string&) override {}
     bool mock_capture_ok = false;
@@ -242,6 +309,34 @@ public:
         out_h = mock_screen_h;
     }
     bool hotkey_bound(piko::HotkeyId) const override { return true; }
+    bool mock_hw_ok = false;
+    piko::HardwareStats mock_hw_stats;
+    bool poll_hwinfo_stats(piko::HardwareStats& out) override {
+        if (!mock_hw_ok) {
+            out = piko::HardwareStats{};
+            return false;
+        }
+        out = mock_hw_stats;
+        return true;
+    }
+    float mock_volume = 0.65f;
+    bool mock_muted = false;
+    int set_volume_calls = 0;
+    int set_mute_calls = 0;
+    bool get_system_volume(float& out_level, bool& out_muted) override {
+        out_level = mock_volume;
+        out_muted = mock_muted;
+        return true;
+    }
+    void set_system_volume(float level) override {
+        mock_volume = std::max(0.0f, std::min(1.0f, level));
+        if (mock_volume > 0.005f) mock_muted = false;
+        ++set_volume_calls;
+    }
+    void set_system_mute(bool muted) override {
+        mock_muted = muted;
+        ++set_mute_calls;
+    }
 };
 
 void test_json_base64_and_parsers() {
@@ -265,6 +360,7 @@ void test_json_base64_and_parsers() {
     assert(piko::parse_imap_search_count("* SEARCH 12 45 99 108\r\nA3B OK\r\n") == 4);
     assert(piko::parse_imap_search_count("* SEARCH\r\nA3B OK\r\n") == 0);
     assert(piko::parse_imap_search_count("A3 BAD syntax\r\n") == -1);
+    assert(piko::parse_imap_search_count("#< CLIXML\r\n<Objs></Objs>* ESEARCH (TAG \"A3\") UID COUNT 7\r\nA3 OK\r\n") == 7);
 
     assert(piko::sanitize_single_line(" abcd efgh\rijkl mnop\n", true) == "abcdefghijklmnop");
     assert(piko::sanitize_single_line("  AIzaSyTest123 \r\n", false) == "AIzaSyTest123");
@@ -393,11 +489,14 @@ void test_json_base64_and_parsers() {
     assert(piko::scale_factor_for_3step(0) == 1.0f);
     assert(piko::scale_factor_for_3step(1) == 1.5f);
     assert(piko::scale_factor_for_3step(2) == 2.0f);
+    assert(piko::scale_factor_for_idle_y(0) == 1.0f);
+    assert(piko::scale_factor_for_idle_y(1) == 1.15f);
+    assert(piko::scale_factor_for_idle_y(2) == 1.25f);
     assert(piko::scale_factor_for_tab_4step(0) == 0.75f);
     assert(piko::scale_factor_for_tab_4step(1) == 1.0f);
     assert(piko::scale_factor_for_tab_4step(2) == 1.25f);
     assert(piko::scale_factor_for_tab_4step(3) == 1.50f);
-    assert(piko::color_to_rgb24(piko::hsv_to_rgb_color(0.0f, 1.0f, 1.0f)) == 0xFF0000u);
+    assert(piko::scale_factor_for_tab_4step(4) == 1.15f);
 
     assert(piko::sanitize_apps_max_count(1) == 8);
     assert(piko::sanitize_apps_max_count(8) == 8);
@@ -405,11 +504,11 @@ void test_json_base64_and_parsers() {
     assert(piko::sanitize_apps_max_count(16) == 16);
     assert(piko::sanitize_apps_max_count(99) == 16);
     {
-        int order[11] = {0, 0, 11, -3, 5, 5, 2, 2, 2, 2, 2};
+        int order[10] = {0, 0, 11, -3, 5, 5, 2, 2, 2, 2};
         piko::sanitize_tab_order(order);
         bool seen[11] = {};
-        for (int i = 0; i < 11; ++i) {
-            assert(order[i] >= 0 && order[i] <= 10);
+        for (int i = 0; i < 10; ++i) {
+            assert(order[i] >= 0 && order[i] <= 10 && order[i] != static_cast<int>(piko::ExpandedTab::Modes));
             assert(!seen[order[i]]);
             seen[order[i]] = true;
         }
@@ -429,39 +528,46 @@ void test_json_base64_and_parsers() {
     sc_s.screen_w = 2400.0f;
     sc_s.screen_h = 1500.0f;
     sc_s.active_tab = piko::ExpandedTab::Piko;
-    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] = 2; // 1.25x of 780x350 -> 975x438
+    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] = 2; // 1.25x of 780x382 -> 975x478
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 975.0f && ch == 438.0f);
-    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] = 3; // 1.50x -> 1170x525
+    assert(cw == 975.0f && ch == 478.0f);
+    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] = 3; // 1.50x -> 1170x573
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 1170.0f && ch == 525.0f);
-    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] = 0; // 0.75x -> 585x263
+    assert(cw == 1170.0f && ch == 573.0f);
+    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] = 0; // 0.75x -> 585x287
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 585.0f && ch == 263.0f);
+    assert(cw == 585.0f && ch == 287.0f);
 
     sc_s.active_tab = piko::ExpandedTab::Mail;
-    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Mail)] = 2; // 1.25x of 780x340 -> 975x425
+    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Mail)] = 2; // 1.25x of 780x368 -> 975x460
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 975.0f && ch == 425.0f);
+    assert(cw == 975.0f && ch == 460.0f);
+    sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Mail)] = 4; // 1.15x of 780x368 -> 897x423
+    piko::compute_target_geometry(sc_s, cw, ch, cr);
+    assert(cw == 897.0f && ch == 423.0f);
 
     sc_s.active_tab = piko::ExpandedTab::Apps;
     sc_s.settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Apps)] = 1; // 1.0x
     sc_s.settings.apps_max_count = 8;
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 700.0f && ch == 252.0f);
+    assert(cw == 740.0f && ch == 286.0f);
     sc_s.settings.apps_max_count = 12;
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 700.0f && ch == 318.0f);
+    assert(cw == 740.0f && ch == 346.0f);
     sc_s.settings.apps_max_count = 16;
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 700.0f && ch == 382.0f);
+    assert(cw == 740.0f && ch == 410.0f);
 
     sc_s.mode = piko::IslandMode::Idle;
+    sc_s.settings.hw_show_island = false;
     sc_s.settings.top_offset_mode = 1;
     sc_s.settings.idle_scale_x_mode = 1; // 1.5x * 86 = 129
-    sc_s.settings.idle_scale_y_mode = 2; // 2x * 26 = 52
+    sc_s.settings.idle_scale_y_mode = 1; // 1.15x * 26 = 29.9 -> round 30
     piko::compute_target_geometry(sc_s, cw, ch, cr);
-    assert(cw == 129.0f && ch == 52.0f);
+    assert(cw == 129.0f && ch == 30.0f);
+    sc_s.settings.idle_scale_y_mode = 2; // 1.25x * 26 = 32.5 -> round 33
+    piko::compute_target_geometry(sc_s, cw, ch, cr);
+    assert(cw == 129.0f && ch == 33.0f);
 
     const std::string om_json = R"json({
         "current":{"temperature_2m":19.4,"apparent_temperature":18.1,"relative_humidity_2m":64,"wind_speed_10m":15.2,"weather_code":2},
@@ -478,27 +584,25 @@ void test_json_base64_and_parsers() {
     assert(winfo.loaded && winfo.current_temp == 19 && winfo.feels_like == 18 && winfo.humidity == 64 && winfo.wind_kmh == 15);
     assert(winfo.daily.size() == 5 && winfo.daily[0].day_label_tr == "Bugün" && winfo.daily[2].precip_prob == 85);
 
-    // v4.0.0 fresh Settings defaults matching user reference screenshots
+    // v5.0 fresh Settings defaults
     {
         piko::Settings def;
-        assert(def.sound_enabled && def.hover_to_expand && def.weather_enabled);
-        assert(!def.hide_in_games && !def.launch_at_login);
+        assert(!def.sound_enabled && !def.quiet_mode && !def.hw_show_cpu_temp && def.hover_to_expand && def.weather_enabled);
+        assert(def.hide_in_games && def.launch_at_login);
         assert(def.language == piko::Language::EN && !def.language_chosen);
-        assert(def.top_offset_mode == 1 && def.idle_scale_x_mode == 2 && def.idle_scale_y_mode == 0);
-        assert(def.surface_theme == piko::SurfaceTheme::DarkGray);
-        assert(def.home_look == piko::HomeLook::Horizon && !def.home_look_neon);
+        assert(def.top_offset_mode == 1 && def.top_offset_px == 2 && def.idle_scale_x_mode == 1 && def.idle_scale_y_mode == 1);
+        assert(def.home_look == piko::HomeLook::SwissRail);
+        assert(def.hw_show_island && def.hw_on_left && def.hw_show_cpu_usage && def.hw_show_gpu_usage && def.hw_show_gpu_temp);
         assert(def.apps_max_count == 12);
-        for (int i = 0; i < 11; ++i) assert(def.tab_order[i] == piko::kDefaultTabOrder[i]);
+        for (int i = 0; i < 10; ++i) assert(def.tab_order[i] == piko::kDefaultTabOrder[i]);
         for (int i = 0; i < 12; ++i) {
-            int expected = (i == static_cast<int>(piko::ExpandedTab::Piko) ||
-                            i == static_cast<int>(piko::ExpandedTab::Mail)) ? 2 : 1;
+            int expected = (i == static_cast<int>(piko::ExpandedTab::Piko))
+                               ? 2
+                               : ((i == static_cast<int>(piko::ExpandedTab::Mail)) ? 4 : 1);
             assert(def.tab_scale_mode[i] == expected);
         }
-        assert(def.use_custom_accent);
-        assert(std::fabs(def.custom_accent_hue - 0.674f) < 1e-4f);
-        assert(def.custom_accent_rgb == 0x2F25FAu);
         assert(def.ai_provider == piko::AiProvider::Gemini && def.api_key.empty());
-        assert(def.ai_model == "gemini-4-hydrogen");
+        assert(def.ai_model == "gemini-3.5-flash-lite");
         assert(def.weather_city == "Adana");
     }
 
@@ -538,37 +642,36 @@ void test_persistence_and_migration() {
     piko::Settings missing_cfg = piko::load_settings(tmp.string());
     assert(!missing_cfg.language_chosen && missing_cfg.weather_city == "Adana");
 
-    // Migrate old default empty-key OpenAI config -> Gemini (Hydrogen 4)
+    // Migrate old default empty-key OpenAI config -> Gemini (3.5 Flash-Lite)
     piko::write_text_file((tmp / "config.json").string(),
                           R"json({"ai_provider":"openai","api_key":"","ai_model":"gpt-4o-mini"})json",
                           false);
     piko::Settings loaded = piko::load_settings(tmp.string());
     assert(loaded.language_chosen);
     assert(loaded.ai_provider == piko::AiProvider::Gemini);
-    assert(loaded.ai_model == "gemini-4-hydrogen");
+    assert(loaded.ai_model == "gemini-3.5-flash-lite");
 
-    // Migrate deprecated gemini-2.5-flash and gemini-4-argon -> gemini-4-hydrogen
+    // Force any Gemini model & verify v5->v6 HomeLook curation migration (removed look 6 -> SwissRail 0, old look 14 -> Orbit 5)
     piko::write_text_file((tmp / "config.json").string(),
-                          R"json({"ai_provider":"gemini","api_key":"AQ.Test","ai_model":"gemini-2.5-flash","home_look":6,"accent_theme":3})json",
+                          R"json({"ai_provider":"gemini","api_key":"AQ.Test","ai_model":"gemini-2.5-flash","home_look":6,"accent_theme":3,"surface_theme":2,"use_custom_accent":true})json",
                           false);
     piko::Settings migrated = piko::load_settings(tmp.string());
     assert(migrated.api_key == "AQ.Test");
-    assert(migrated.ai_model == "gemini-4-hydrogen");
-    assert(static_cast<int>(migrated.home_look) == 6);
-    assert(static_cast<int>(migrated.accent_theme) == 3);
+    assert(migrated.ai_model == "gemini-3.5-flash-lite");
+    assert(migrated.home_look == piko::HomeLook::SwissRail);
 
     piko::write_text_file((tmp / "config.json").string(),
-                          R"json({"ai_provider":"gemini","api_key":"AQ.Test","ai_model":"gemini-4-argon"})json",
+                          R"json({"ai_provider":"gemini","api_key":"AQ.Test","ai_model":"gemini-4-hydrogen"})json",
                           false);
-    assert(piko::load_settings(tmp.string()).ai_model == "gemini-4-hydrogen");
+    assert(piko::load_settings(tmp.string()).ai_model == "gemini-3.5-flash-lite");
 
-    // v2->v3 top_offset_mode migration & custom accent persistence
+    // v2->v6 top_offset_mode & curated HomeLook migration (old 14 -> Orbit 5, old 11 -> Cinema 4)
     piko::write_text_file((tmp / "config.json").string(),
-                          R"json({"ai_provider":"gemini","top_offset_mode":1,"home_look":10})json",
+                          R"json({"ai_provider":"gemini","top_offset_mode":1,"home_look":14})json",
                           false);
     piko::Settings v2_mig1 = piko::load_settings(tmp.string());
     assert(v2_mig1.top_offset_mode == 2); // old 6px (1) -> new 6px (2)
-    assert(static_cast<int>(v2_mig1.home_look) == 10);
+    assert(v2_mig1.home_look == piko::HomeLook::Orbit);
 
     piko::write_text_file((tmp / "config.json").string(),
                           R"json({"config_version":3,"top_offset_mode":1,"expanded_scale_mode":2,"idle_scale_x_mode":1,"idle_scale_y_mode":2,"piko_size_mode":2,"mail_size_mode":0,"use_custom_accent":true,"custom_accent_rgb":"#38BDF8","custom_accent_hue":0.55})json",
@@ -580,32 +683,56 @@ void test_persistence_and_migration() {
     assert(v3_to_v4.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Home)] == 3);
     assert(v3_to_v4.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] == 3);
     assert(v3_to_v4.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Mail)] == 1);
-    for (int i = 0; i < 11; ++i) assert(v3_to_v4.tab_order[i] == i);
-    assert(v3_to_v4.use_custom_accent && v3_to_v4.custom_accent_rgb == 0x38BDF8u);
+    for (int i = 0; i < 10; ++i) {
+        assert(v3_to_v4.tab_order[i] != static_cast<int>(piko::ExpandedTab::Modes));
+    }
 
-    // v4/v5 round-trip persistence (surface_theme, home_look_neon, apps_max_count, tab_order, tab_scale_mode, language)
+    // v6 -> v7 idle_scale_y_mode migration: old 1 (1.25x) -> 2 (new 1.25x)
+    piko::write_text_file((tmp / "config.json").string(),
+                          R"json({"config_version":6,"idle_scale_y_mode":1,"sound_enabled":true,"hw_show_cpu_temp":true})json",
+                          false);
+    {
+        piko::Settings v6_mig = piko::load_settings(tmp.string());
+        assert(v6_mig.idle_scale_y_mode == 2);
+        assert(!v6_mig.sound_enabled && !v6_mig.hw_show_cpu_temp);
+    }
+
+    // v7 round-trip persistence (glass_theme, hw_*, home_look, apps_max_count, tab_order[10], tab_scale_mode incl. 1.15x, language, top_offset_px, hotkeys)
     piko::Settings v4 = v3_to_v4;
     v4.language = piko::Language::JA;
     v4.language_chosen = true;
-    v4.surface_theme = piko::SurfaceTheme::WarmSand;
-    v4.home_look = piko::HomeLook::Horizon;
-    v4.home_look_neon = true;
+    v4.home_look = piko::HomeLook::Orbit;
+    v4.glass_theme = piko::GlassTheme::Cream; // theme picker removed: always normalized to Titanium on load
+    v4.idle_scale_y_mode = 1; // 1.15x
+    v4.hw_show_island = true;
+    v4.hw_on_left = true;
+    v4.hw_show_gpu_usage = false;
+    v4.hw_show_cpu_temp = true; // removed: normalized to false
+    v4.sound_enabled = true;    // removed: normalized to false
+    v4.top_offset_px = 24;
     v4.top_offset_mode = 4;
     v4.apps_max_count = 16;
+    v4.hotkeys[1] = piko::HotkeyBinding{piko::kModCtrl | piko::kModShift, 'K'};
+    int orig0 = v4.tab_order[0], orig1 = v4.tab_order[1];
     std::swap(v4.tab_order[0], v4.tab_order[1]);
     v4.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Weather)] = 0;
     v4.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Apps)] = 3;
+    v4.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Mail)] = 4; // 1.15x
     piko::save_settings(tmp.string(), v4);
     piko::Settings v4_loaded = piko::load_settings(tmp.string());
     assert(v4_loaded.language == piko::Language::JA && v4_loaded.language_chosen);
-    assert(v4_loaded.surface_theme == piko::SurfaceTheme::WarmSand);
-    assert(v4_loaded.home_look == piko::HomeLook::Horizon);
-    assert(v4_loaded.home_look_neon);
-    assert(v4_loaded.top_offset_mode == 4);
+    assert(v4_loaded.home_look == piko::HomeLook::Orbit);
+    assert(v4_loaded.glass_theme == piko::GlassTheme::Titanium);
+    assert(v4_loaded.idle_scale_y_mode == 1);
+    assert(v4_loaded.hw_show_island && v4_loaded.hw_on_left && !v4_loaded.hw_show_gpu_usage && !v4_loaded.hw_show_cpu_temp);
+    assert(!v4_loaded.sound_enabled);
+    assert(v4_loaded.top_offset_px == 24);
     assert(v4_loaded.apps_max_count == 16);
-    assert(v4_loaded.tab_order[0] == 1 && v4_loaded.tab_order[1] == 0);
+    assert(v4_loaded.tab_order[0] == orig1 && v4_loaded.tab_order[1] == orig0);
+    assert(v4_loaded.hotkeys[1].mods == (piko::kModCtrl | piko::kModShift) && v4_loaded.hotkeys[1].vk == 'K');
     assert(v4_loaded.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Weather)] == 0);
     assert(v4_loaded.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Apps)] == 3);
+    assert(v4_loaded.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Mail)] == 4);
     v4.language = piko::Language::PT_BR;
     piko::save_settings(tmp.string(), v4);
     assert(piko::load_settings(tmp.string()).language == piko::Language::PT_BR);
@@ -613,15 +740,11 @@ void test_persistence_and_migration() {
     loaded.api_key = "AIzaTestKey";
     loaded.gmail_email = "user@gmail.com";
     loaded.gmail_app_password = "abcdefghijklmnop";
-    loaded.use_custom_accent = true;
-    loaded.custom_accent_rgb = 0xFB7185u;
-    loaded.custom_accent_hue = 0.96f;
     assert(piko::save_settings(tmp.string(), loaded));
     piko::Settings reloaded = piko::load_settings(tmp.string());
     assert(reloaded.api_key == "AIzaTestKey");
     assert(reloaded.gmail_email == "user@gmail.com");
     assert(reloaded.gmail_app_password == "abcdefghijklmnop");
-    assert(reloaded.use_custom_accent && reloaded.custom_accent_rgb == 0xFB7185u);
 
     std::vector<piko::AppEntry> apps = {
         {"/Applications/Safari.app", "Safari", 4, 9, 12345, true, false, true}
@@ -718,14 +841,14 @@ void test_controller_features_and_hitboxes() {
     ctrl.init();
     DummyCanvas dc;
 
-    // First-run language onboarding: opens expanded at 700x300, blocks leave/Esc/toggle collapse
+    // First-run language onboarding: opens expanded at 740x324, blocks leave/Esc/toggle collapse
     {
         assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
         assert(ctrl.snapshot().show_language_onboarding);
         assert(ctrl.snapshot().opened_by_keyboard);
         float ow = 0, oh = 0, orad = 0;
         piko::compute_target_geometry(ctrl.snapshot(), ow, oh, orad);
-        assert(ow == 700.0f && oh == 300.0f);
+        assert(ow == 740.0f && oh == 324.0f);
 
         ctrl.on_mouse_leave();
         for (int i = 0; i < 40; ++i) ctrl.on_tick(1.0 / 60.0);
@@ -748,31 +871,48 @@ void test_controller_features_and_hitboxes() {
         assert(piko::load_settings(tmp.string()).language_chosen);
     }
 
-    // Verify default 2x compact width (172px), then set compact width to 1x & hover_to_expand=false for legacy compact-1x regressions
+    // Verify v5.0 default compact 1.5x x 1.15x + hardware mini-island on left, then reset to compact-1x for legacy regressions
     {
         ctrl.toggle_expand();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
         assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
-        assert(plat.last_env_w == 172.0f && plat.last_env_h == 26.0f);
+        assert(plat.last_env_h == 30.0f && plat.last_env_w > 240.0f);
 
         ctrl.open_settings();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        piko::Point pt_hw0 = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Hardware));
+        ctrl.on_mouse_up(pt_hw0, pt_hw0);
+        piko::Point pt_hwtog0 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleHwSetting, 0);
+        ctrl.on_mouse_up(pt_hwtog0, pt_hwtog0);
+        assert(!ctrl.snapshot().settings.hw_show_island);
+
         piko::Point pt_sz0 = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Size));
         ctrl.on_mouse_up(pt_sz0, pt_sz0);
+        piko::Point pt_dw = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSizeDropdown, 100);
+        ctrl.on_mouse_up(pt_dw, pt_dw);
         piko::Point pt_ix1 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectIdleScaleX, 0);
         ctrl.on_mouse_up(pt_ix1, pt_ix1);
         assert(ctrl.snapshot().settings.idle_scale_x_mode == 0);
+        assert(ctrl.snapshot().open_size_dropdown == -1);
+        piko::Point pt_dh = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSizeDropdown, 101);
+        ctrl.on_mouse_up(pt_dh, pt_dh);
+        piko::Point pt_iy1 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectIdleScaleY, 0);
+        ctrl.on_mouse_up(pt_iy1, pt_iy1);
+        assert(ctrl.snapshot().settings.idle_scale_y_mode == 0);
 
         piko::Point pt_gen0 = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::General));
         ctrl.on_mouse_up(pt_gen0, pt_gen0);
         piko::Point pt_hov0 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 2);
         ctrl.on_mouse_up(pt_hov0, pt_hov0);
         assert(!ctrl.snapshot().settings.hover_to_expand);
+        piko::Point pt_hg0 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 3);
+        ctrl.on_mouse_up(pt_hg0, pt_hg0);
+        assert(!ctrl.snapshot().settings.hide_in_games);
 
         ctrl.toggle_expand();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
         assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
-        assert(plat.last_env_w == 86.0f);
+        assert(plat.last_env_w == 86.0f && plat.last_env_h == 26.0f);
     }
 
     // Drag enter -> DropTarget -> leave -> Idle
@@ -784,14 +924,79 @@ void test_controller_features_and_hitboxes() {
     ctrl.on_file_drag_leave();
     assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
 
-    // Drop a directory into Tray
-    ctrl.on_files_dropped({(tmp / "my_folder").string()});
-    assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
-    assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Tray);
-    assert(ctrl.snapshot().tray_files.size() == 1);
-    assert(ctrl.snapshot().tray_files[0].is_directory);
-    assert(ctrl.snapshot().tray_files[0].ext == "DIR");
-    assert(ctrl.snapshot().tray_files[0].item_count == 1);
+    // Drop a file into Tray -> auto-starts QR share server & generates QR matrix
+    {
+        std::string sample_file = (tmp / "share_me.txt").string();
+        piko::write_text_file(sample_file, "Hello Phone QR!", false);
+        ctrl.on_files_dropped({sample_file});
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Tray);
+        assert(ctrl.snapshot().tray.has_file);
+        assert(ctrl.snapshot().tray.file_name == "share_me.txt");
+        assert(ctrl.snapshot().tray.qr_active);
+        assert(!ctrl.snapshot().tray.qr_url.empty());
+        assert(ctrl.snapshot().tray.qr_size >= 21);
+        assert(ctrl.snapshot().tray.qr_modules.size() ==
+               static_cast<size_t>(ctrl.snapshot().tray.qr_size * ctrl.snapshot().tray.qr_size));
+
+        // Switch to Email mode (param 1: 0=Wi-Fi QR, 1=Email) -> edit recipient
+        piko::Point pt_em = render_and_find_hit(ctrl, dc, piko::HitAction::TraySetMode, 1);
+        ctrl.on_mouse_up(pt_em, pt_em);
+        assert(ctrl.snapshot().tray.mode == piko::TrayShareMode::Email);
+        piko::Point pt_to = render_and_find_hit(ctrl, dc, piko::HitAction::TrayEditEmailTo);
+        ctrl.on_mouse_up(pt_to, pt_to);
+        plat.set_clipboard_text("phone@example.com");
+        ctrl.on_key_special(5, true);
+        assert(ctrl.snapshot().tray.email_to == "phone@example.com");
+
+        // Music seek controls: -10s, +10s, smooth draggable timeline scrubber + post-drag advance
+        piko::MediaInfo m;
+        m.active = true;
+        m.playing = true;
+        m.title = "Test Track";
+        m.artist = "Artist";
+        m.player = "Spotify";
+        m.elapsed_sec = 45.0;
+        m.duration_sec = 200.0;
+        plat.next_media_poll = m;
+        ctrl.on_media_update(m);
+        piko::Point pt_mus = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Music));
+        ctrl.on_mouse_up(pt_mus, pt_mus);
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        piko::Point pt_sb = render_and_find_hit(ctrl, dc, piko::HitAction::MediaSeekBack);
+        ctrl.on_mouse_up(pt_sb, pt_sb);
+        assert(plat.last_seek_delta == -10.0);
+        assert(std::fabs(ctrl.snapshot().media.elapsed_sec - 35.0) < 0.1);
+        piko::Point pt_sf = render_and_find_hit(ctrl, dc, piko::HitAction::MediaSeekForward);
+        ctrl.on_mouse_up(pt_sf, pt_sf);
+        assert(plat.last_seek_delta == 10.0);
+        assert(std::fabs(ctrl.snapshot().media.elapsed_sec - 45.0) < 0.1);
+        piko::Point pt_st = render_and_find_hit(ctrl, dc, piko::HitAction::MediaSeekTrack, 0);
+        ctrl.on_mouse_down(pt_st);
+        ctrl.on_mouse_move(pt_st);
+        ctrl.on_mouse_up(pt_st, pt_st);
+        assert(plat.last_seek_pos > 90.0 && plat.last_seek_pos < 110.0);
+        double dropped_pos = ctrl.snapshot().media.elapsed_sec;
+        // Stale poll immediately after drag must NOT snap position backwards
+        ctrl.on_media_update(m);
+        assert(std::fabs(ctrl.snapshot().media.elapsed_sec - dropped_pos) < 0.1);
+        // Second ticks must advance scrubber smoothly from dropped position
+        ctrl.on_second_tick();
+        ctrl.on_second_tick();
+        assert(ctrl.snapshot().media.elapsed_sec >= dropped_pos + 1.9);
+        assert(ctrl.snapshot().music_thumb_spring.target > static_cast<float>(dropped_pos / 200.0));
+        plat.next_media_poll = piko::MediaInfo{};
+        ctrl.on_media_update(piko::MediaInfo{});
+
+        // Return to Tray & Clear tray stops QR server and resets state
+        piko::Point pt_tr = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Tray));
+        ctrl.on_mouse_up(pt_tr, pt_tr);
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        piko::Point pt_clr = render_and_find_hit(ctrl, dc, piko::HitAction::ClearTray);
+        ctrl.on_mouse_up(pt_clr, pt_clr);
+        assert(!ctrl.snapshot().tray.has_file && !ctrl.snapshot().tray.qr_active);
+    }
 
     // Collapse -> Idle click should expand immediately
     ctrl.toggle_expand();
@@ -843,22 +1048,10 @@ void test_controller_features_and_hitboxes() {
     ctrl.on_key_special(5, true); // Paste auto-saves!
     assert(piko::load_settings(tmp.string()).api_key == "AIzaMockKey");
 
-    // Verify all 4 AI model presets
-    static constexpr const char* kExpectedPresets[4] = {
-        "gemini-4-hydrogen", "gemini-4-carbon", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"
-    };
-    for (int pi = 1; pi < 4; ++pi) {
-        piko::Point pt_pr = render_and_find_hit(ctrl, dc, piko::HitAction::SelectAiModelPreset, pi);
-        ctrl.on_mouse_up(pt_pr, pt_pr);
-        assert(ctrl.snapshot().settings.ai_model == kExpectedPresets[pi]);
-    }
-    {
-        piko::Point pt_pr0 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectAiModelPreset, 0);
-        ctrl.on_mouse_up(pt_pr0, pt_pr0);
-        assert(ctrl.snapshot().settings.ai_model == "gemini-4-hydrogen");
-    }
+    // Verify Gemini is locked to gemini-3.5-flash-lite (no other Gemini presets)
+    assert(ctrl.snapshot().settings.ai_model == "gemini-3.5-flash-lite");
 
-    // Switch to Piko tab, type prompt, press Enter (SSE streaming with Hydrogen 4)
+    // Switch to Piko tab, type prompt, press Enter (SSE streaming with Gemini 3.5 Flash-Lite)
     piko::Point pt_piko = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Piko));
     ctrl.on_mouse_up(pt_piko, pt_piko);
     for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
@@ -866,24 +1059,13 @@ void test_controller_features_and_hitboxes() {
     ctrl.on_key_char("Hello");
     ctrl.on_key_special(2, false);
     assert(plat.last_post_url.find("generativelanguage.googleapis.com") != std::string::npos);
-    assert(plat.last_post_url.find("gemini-4-hydrogen:streamGenerateContent?alt=sse") != std::string::npos);
+    assert(plat.last_post_url.find("gemini-3.5-flash-lite:streamGenerateContent?alt=sse") != std::string::npos);
     assert(plat.last_post_url.find("AIzaMockKey") == std::string::npos);
     assert(plat.last_post_headers["x-goog-api-key"] == "AIzaMockKey");
     assert(ctrl.snapshot().chat.messages.size() == 2);
     assert(ctrl.snapshot().chat.messages.back().text == "Merhaba from Gemini");
     assert(plat.notify_count == 1);
     assert(!plat.last_notify_title.empty() && !plat.last_notify_body.empty());
-
-    // Transient 503 fallback -> gemini-3.5-flash-lite answers and keeps saved ai_model == gemini-4-hydrogen
-    plat.post_queue = {
-        {503, R"json({"error":{"message":"Service temporarily overloaded"}})json", ""},
-        {200, R"json({"candidates":[{"content":{"parts":[{"text":"Yedek modelden net yanit"}]}}]})json", ""},
-    };
-    ctrl.on_key_char("Merhaba");
-    ctrl.on_key_special(2, false);
-    assert(ctrl.snapshot().settings.ai_model == "gemini-4-hydrogen");
-    assert(ctrl.snapshot().chat.active_model_label == "3.5-lite");
-    assert(ctrl.snapshot().chat.messages.back().text == "Yedek modelden net yanit");
 
     // Long scrollable Piko chat + Up/Down/Page scroll + NewChat reset
     std::string chat_body;
@@ -923,7 +1105,7 @@ void test_controller_features_and_hitboxes() {
     assert(ctrl.snapshot().chat.scroll_y == 0.0f);
     assert(ctrl.snapshot().chat_sessions.size() == 2);
     assert(ctrl.snapshot().active_chat_index == 1);
-    assert(ctrl.snapshot().chat_sessions[0].messages.size() == 6);
+    assert(ctrl.snapshot().chat_sessions[0].messages.size() == 4);
 
     // Hover-to-expand + hover_reopen_cooldown & hover-to-collapse test
     {
@@ -996,7 +1178,7 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_mouse_up(pt_mus, pt_mus);
         assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Music);
 
-        // v3.1 minimalist Music tab: no broken prev/playpause/next/accessibility controls rendered
+        // Music tab renders full playback + seek controls (Prev, -10s, Play/Pause, +10s, Next)
         std::vector<piko::HitRegion> mhits;
         piko::AppState msnap = ctrl.snapshot();
         float mw = 0, mh = 0, mr = 0;
@@ -1006,17 +1188,20 @@ void test_controller_features_and_hitboxes() {
         msnap.radius_spring.snap(mr);
         piko::draw_island(dc, msnap, mw + 56.0f, mh + 42.0f, 28.0f, &mhits);
         assert(!mhits.empty());
+        bool has_prev = false, has_play = false, has_next = false, has_sb = false, has_sf = false;
         for (const auto& hr : mhits) {
-            assert(hr.action != piko::HitAction::MediaPrev);
-            assert(hr.action != piko::HitAction::MediaPlayPause);
-            assert(hr.action != piko::HitAction::MediaNext);
-            assert(hr.action != piko::HitAction::MediaRequestAccessibility);
+            if (hr.action == piko::HitAction::MediaPrev) has_prev = true;
+            if (hr.action == piko::HitAction::MediaPlayPause) has_play = true;
+            if (hr.action == piko::HitAction::MediaNext) has_next = true;
+            if (hr.action == piko::HitAction::MediaSeekBack) has_sb = true;
+            if (hr.action == piko::HitAction::MediaSeekForward) has_sf = true;
         }
+        assert(has_prev && has_play && has_next && has_sb && has_sf);
         assert(msnap.media.title == "Track");
         assert(msnap.media.player == "YouTube");
     }
 
-    // Gemini deprecated model auto-fallback -> retry 200 -> saves migrated model
+    // Gemini always uses gemini-3.5-flash-lite for TestAiSettings
     {
         ctrl.open_settings();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
@@ -1028,18 +1213,14 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_key_special(5, true);
 
         plat.post_queue = {
-            {400, R"json({"error":{"message":"This model models/gemini-3.8-flash is no longer available to new users."}})json", ""},
-            {200, R"json({"candidates":[{"content":{"parts":[{"text":"Fallback OK"}]}}]})json", ""},
+            {200, R"json({"candidates":[{"content":{"parts":[{"text":"OK"}]}}]})json", ""},
         };
-        ctrl.on_key_special(4, false); // Tab to Model
-        ctrl.on_key_special(6, true);  // Cmd+A
-        ctrl.on_key_special(1, false); // clear
-        ctrl.on_key_char("gemini-old-model");
         const int notify_before_test = plat.notify_count;
         piko::Point pt_test = render_and_find_hit(ctrl, dc, piko::HitAction::TestAiSettings);
         ctrl.on_mouse_up(pt_test, pt_test);
         assert(ctrl.snapshot().ai_test_ok);
         assert(ctrl.snapshot().settings.ai_model == "gemini-3.5-flash-lite");
+        assert(plat.last_post_url.find("gemini-3.5-flash-lite:generateContent") != std::string::npos);
         assert(plat.notify_count == notify_before_test);
     }
 
@@ -1172,8 +1353,8 @@ void test_controller_features_and_hitboxes() {
             assert(isv.glow_a > 0.0f);
             std::vector<piko::HitRegion> ihits;
             piko::draw_island_idle_content(dc, ims, {0.0f, 0.0f, 102.0f, 28.0f}, &ihits);
-            assert(!ihits.empty() && ihits[0].action == piko::HitAction::SelectTab &&
-                   ihits[0].param == static_cast<int>(piko::ExpandedTab::Music));
+            // Compact idle pill preserves user's last active tab (does not force Music tab)
+            assert(!ihits.empty() && ihits[0].action == piko::HitAction::ExpandIsland);
 
             // Verify subtle +16pt active expansion across 1x/1.5x/2x and notched geometries
             ims.has_notch = false;
@@ -1192,6 +1373,7 @@ void test_controller_features_and_hitboxes() {
             piko::compute_target_geometry(ims, gw, gh, gr);
             assert(gw == 145.0f && gh == 28.0f);
             ims.has_notch = true;
+            ims.settings.top_offset_px = 0;
             ims.settings.top_offset_mode = 0;
             ims.settings.idle_scale_x_mode = 0; // 1x notched
             piko::compute_target_geometry(ims, gw, gh, gr);
@@ -1251,7 +1433,7 @@ void test_controller_features_and_hitboxes() {
         ctrl.open_settings();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
 
-        // Equal-spaced 12 top-bar SelectTab hitboxes with no overlaps and Settings anchored rightmost
+        // Equal-spaced 11 dock SelectTab hitboxes (Modes removed) with no overlaps and Settings anchored rightmost
         std::vector<piko::HitRegion> thits;
         piko::AppState tsnap = ctrl.snapshot();
         float tw = 0, th = 0, tr = 0;
@@ -1261,7 +1443,7 @@ void test_controller_features_and_hitboxes() {
         for (const auto& hr : thits) {
             if (hr.action == piko::HitAction::SelectTab) tabs.push_back(hr);
         }
-        assert(tabs.size() == 12);
+        assert(tabs.size() == 11);
         std::sort(tabs.begin(), tabs.end(), [](const piko::HitRegion& a, const piko::HitRegion& b) {
             return a.rect.x < b.rect.x;
         });
@@ -1270,51 +1452,111 @@ void test_controller_features_and_hitboxes() {
             assert(tabs[i].rect.x + tabs[i].rect.w <= tabs[i + 1].rect.x + 0.05f);
         }
 
-        // Settings > Theme: select WarmSand surface + scroll down to Horizon Neon look
-        piko::Point pt_thm = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Theme));
+        // Settings > Layout: standard Titanium glass (no Glass Theme picker) + 6 curated Home Layouts
+        piko::Point pt_thm = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Layout));
         ctrl.on_mouse_up(pt_thm, pt_thm);
-        piko::Point pt_ws = render_and_find_hit(ctrl, dc, piko::HitAction::SelectSurfaceTheme, static_cast<int>(piko::SurfaceTheme::WarmSand));
-        ctrl.on_mouse_up(pt_ws, pt_ws);
-        render_and_find_hit(ctrl, dc, piko::HitAction::SelectHomeLook, 0);
-        ctrl.on_scroll(-800.0f);
-        int horizon_neon_idx = 12 + static_cast<int>(piko::HomeLook::Horizon);
-        piko::Point pt_hl = render_and_find_hit(ctrl, dc, piko::HitAction::SelectHomeLook, horizon_neon_idx);
-        ctrl.on_mouse_up(pt_hl, pt_hl);
-        assert(ctrl.snapshot().settings.surface_theme == piko::SurfaceTheme::WarmSand);
-        assert(ctrl.snapshot().settings.home_look == piko::HomeLook::Horizon);
-        assert(ctrl.snapshot().settings.home_look_neon);
+        assert(ctrl.snapshot().settings.glass_theme == piko::GlassTheme::Titanium);
+        {
+            piko::AppState lsnap = ctrl.snapshot();
+            float lw = 0, lh = 0, lr = 0;
+            piko::compute_target_geometry(lsnap, lw, lh, lr);
+            lsnap.width_spring.snap(lw);
+            lsnap.height_spring.snap(lh);
+            lsnap.radius_spring.snap(lr);
+            std::vector<piko::HitRegion> lhits;
+            piko::draw_island(dc, lsnap, lw + 56.0f, lh + 42.0f, 28.0f, &lhits);
+            int look_cnt = 0;
+            for (const auto& hr : lhits) {
+                assert(hr.action != piko::HitAction::SelectGlassTheme);
+                if (hr.action == piko::HitAction::SelectHomeLook) ++look_cnt;
+            }
+            assert(look_cnt == piko::kHomeLookCount);
+        }
 
-        // Settings > Size: set Home to 1.50x (mode 3) independently of Apps/Piko/Mail
+        int orbit_idx = static_cast<int>(piko::HomeLook::Orbit);
+        piko::Point pt_orb = render_and_find_hit(ctrl, dc, piko::HitAction::SelectHomeLook, orbit_idx);
+        ctrl.on_mouse_up(pt_orb, pt_orb);
+        assert(ctrl.snapshot().settings.home_look == piko::HomeLook::Orbit);
+        int mono_idx = static_cast<int>(piko::HomeLook::Monolith);
+        piko::Point pt_mono = render_and_find_hit(ctrl, dc, piko::HitAction::SelectHomeLook, mono_idx);
+        ctrl.on_mouse_up(pt_mono, pt_mono);
+        assert(ctrl.snapshot().settings.home_look == piko::HomeLook::Monolith);
+
+        // Settings > Size: collapsible chip -> Compact Height 1.15x, Home 1.50x, Mail 1.15x
         piko::Point pt_sz = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Size));
         ctrl.on_mouse_up(pt_sz, pt_sz);
-        piko::Point pt_hm_150 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTabScale, 0 * 4 + 3);
+        piko::Point pt_chdrop = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSizeDropdown, 101);
+        ctrl.on_mouse_up(pt_chdrop, pt_chdrop);
+        piko::Point pt_ch115 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectIdleScaleY, 1);
+        ctrl.on_mouse_up(pt_ch115, pt_ch115);
+        assert(ctrl.snapshot().settings.idle_scale_y_mode == 1);
+
+        piko::Point pt_hdrop = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSizeDropdown, 0);
+        ctrl.on_mouse_up(pt_hdrop, pt_hdrop);
+        piko::Point pt_hm_150 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTabScale, 0 * 5 + 3);
         ctrl.on_mouse_up(pt_hm_150, pt_hm_150);
         assert(ctrl.snapshot().settings.tab_scale_mode[0] == 3);
         assert(ctrl.snapshot().settings.tab_scale_mode[static_cast<int>(piko::ExpandedTab::Piko)] == 2);
 
-        // Settings > Apps: set 16 apps, reorder slot 1 left, then Reset -> kDefaultTabOrder
+        const int mail_ti = static_cast<int>(piko::ExpandedTab::Mail);
+        piko::Point pt_mdrop = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSizeDropdown, mail_ti);
+        ctrl.on_mouse_up(pt_mdrop, pt_mdrop);
+        piko::Point pt_ml_115 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTabScale, mail_ti * 5 + 4);
+        ctrl.on_mouse_up(pt_ml_115, pt_ml_115);
+        assert(ctrl.snapshot().settings.tab_scale_mode[mail_ti] == 4);
+
+        // Settings > Apps: set 16 apps + interactive Bottom Dock Drag-and-Drop Reorder (Reset button removed)
         piko::Point pt_ap = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Apps));
         ctrl.on_mouse_up(pt_ap, pt_ap);
+        {
+            piko::AppState as = ctrl.snapshot();
+            float aw = 0, ah = 0, ar = 0;
+            piko::compute_target_geometry(as, aw, ah, ar);
+            as.width_spring.snap(aw); as.height_spring.snap(ah); as.radius_spring.snap(ar);
+            std::vector<piko::HitRegion> ahits;
+            piko::draw_island(dc, as, aw + 56.0f, ah + 42.0f, 28.0f, &ahits);
+            for (const auto& hr : ahits) {
+                assert(hr.action != piko::HitAction::ResetTabOrder);
+            }
+        }
         piko::Point pt_cnt16 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectAppsMaxCount, 16);
         ctrl.on_mouse_up(pt_cnt16, pt_cnt16);
         assert(ctrl.snapshot().settings.apps_max_count == 16);
-        piko::Point pt_mv = render_and_find_hit(ctrl, dc, piko::HitAction::MoveTabOrder, 1 * 2 + 0);
-        ctrl.on_mouse_up(pt_mv, pt_mv);
-        assert(ctrl.snapshot().settings.tab_order[0] == piko::kDefaultTabOrder[1] &&
-               ctrl.snapshot().settings.tab_order[1] == piko::kDefaultTabOrder[0]);
-        piko::Point pt_rst = render_and_find_hit(ctrl, dc, piko::HitAction::ResetTabOrder);
-        ctrl.on_mouse_up(pt_rst, pt_rst);
-        for (int i = 0; i < 11; ++i) {
-            assert(ctrl.snapshot().settings.tab_order[i] == piko::kDefaultTabOrder[i]);
-        }
 
-        // Restore Home Black / enable hover_to_expand (case 2), verify keyboard-opened stays open on cursor leave
-        piko::Point pt_thm2 = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Theme));
-        ctrl.on_mouse_up(pt_thm2, pt_thm2);
-        piko::Point pt_blk = render_and_find_hit(ctrl, dc, piko::HitAction::SelectSurfaceTheme, static_cast<int>(piko::SurfaceTheme::Black));
-        ctrl.on_mouse_up(pt_blk, pt_blk);
+        piko::Point pt_reord = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleDockReorder);
+        ctrl.on_mouse_up(pt_reord, pt_reord);
+        assert(ctrl.snapshot().dock_reorder_mode);
+        piko::Point pt_slot0 = render_and_find_hit(ctrl, dc, piko::HitAction::DockReorderSlot, 0);
+        piko::Point pt_slot2 = render_and_find_hit(ctrl, dc, piko::HitAction::DockReorderSlot, 2);
+        ctrl.on_mouse_down(pt_slot0);
+        ctrl.on_mouse_move(pt_slot2);
+        ctrl.on_mouse_up(pt_slot2, pt_slot2);
+        assert(ctrl.snapshot().settings.tab_order[2] == piko::kDefaultTabOrder[0]);
+        assert(piko::load_settings(tmp.string()).tab_order[2] == piko::kDefaultTabOrder[0]);
+        ctrl.on_mouse_up(pt_reord, pt_reord);
+        assert(!ctrl.snapshot().dock_reorder_mode);
+        assert(piko::load_settings(tmp.string()).tab_order[2] == piko::kDefaultTabOrder[0]);
+
+        // Settings > General: verify Sounds toggle removed, enable hover_to_expand (case 2)
         piko::Point pt_gen = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::General));
         ctrl.on_mouse_up(pt_gen, pt_gen);
+        {
+            piko::AppState gs = ctrl.snapshot();
+            float gw = 0, gh = 0, gr = 0;
+            piko::compute_target_geometry(gs, gw, gh, gr);
+            gs.width_spring.snap(gw); gs.height_spring.snap(gh); gs.radius_spring.snap(gr);
+            std::vector<piko::HitRegion> ghits;
+            dc.drawn_texts.clear();
+            dc.capture_draws = true;
+            piko::draw_island(dc, gs, gw + 56.0f, gh + 42.0f, 28.0f, &ghits);
+            dc.capture_draws = false;
+            for (const auto& hr : ghits) {
+                assert(!(hr.action == piko::HitAction::ToggleSettingBool && hr.param == 0));
+            }
+            for (const auto& t : dc.drawn_texts) {
+                assert(t != "Sounds" && t != "Sesler");
+            }
+        }
         piko::Point pt_hov = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 2);
         if (!ctrl.snapshot().settings.hover_to_expand) {
             ctrl.on_mouse_up(pt_hov, pt_hov);
@@ -1360,7 +1602,7 @@ void test_controller_features_and_hitboxes() {
         assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
     }
 
-    // Render every mode, all 4 SurfaceThemes x all 12 tabs, all 7 SettingsTabs, and all 24 HomeLooks (Classic + Neon)
+    // Render every mode, all 12 tabs, all 7 SettingsTabs, and all 12 Monochrome Glass HomeLooks
     piko::AppState st = ctrl.snapshot();
     std::vector<piko::HitRegion> hits;
     for (auto m : {piko::IslandMode::Tucked, piko::IslandMode::Idle, piko::IslandMode::DropTarget,
@@ -1375,42 +1617,41 @@ void test_controller_features_and_hitboxes() {
     }
     st.mode = piko::IslandMode::Expanded;
     st.settings.apps_max_count = 16;
-    for (int surf = 0; surf < 4; ++surf) {
-        st.settings.surface_theme = static_cast<piko::SurfaceTheme>(surf);
-        for (int t = 0; t <= 11; ++t) {
-            st.active_tab = static_cast<piko::ExpandedTab>(t);
-            piko::compute_target_geometry(st, w, h, r);
-            st.width_spring.snap(w);
-            st.height_spring.snap(h);
-            st.radius_spring.snap(r);
-            piko::draw_island(dc, st, w + 56.0f, h + 42.0f, 28.0f, &hits);
-            assert(!hits.empty());
-        }
-        st.active_tab = piko::ExpandedTab::Settings;
+    for (int t = 0; t <= 11; ++t) {
+        st.active_tab = static_cast<piko::ExpandedTab>(t);
         piko::compute_target_geometry(st, w, h, r);
         st.width_spring.snap(w);
         st.height_spring.snap(h);
         st.radius_spring.snap(r);
-        for (int sub = 0; sub < 7; ++sub) {
-            st.settings_tab = static_cast<piko::SettingsTab>(sub);
-            piko::draw_island(dc, st, w + 56.0f, h + 42.0f, 28.0f, &hits);
-            assert(!hits.empty());
-        }
+        piko::draw_island(dc, st, w + 56.0f, h + 42.0f, 28.0f, &hits);
+        assert(!hits.empty());
     }
+    st.active_tab = piko::ExpandedTab::Settings;
+    piko::compute_target_geometry(st, w, h, r);
+    st.width_spring.snap(w);
+    st.height_spring.snap(h);
+    st.radius_spring.snap(r);
+    for (int sub = 0; sub < 8; ++sub) {
+        st.settings_tab = static_cast<piko::SettingsTab>(sub);
+        piko::draw_island(dc, st, w + 56.0f, h + 42.0f, 28.0f, &hits);
+        assert(!hits.empty());
+    }
+    // Render all 6 Curated HomeLayouts across all 6 Glass Themes
     st.active_tab = piko::ExpandedTab::Home;
     piko::compute_target_geometry(st, w, h, r);
     st.width_spring.snap(w);
     st.height_spring.snap(h);
     st.radius_spring.snap(r);
-    for (int neon = 0; neon <= 1; ++neon) {
-        st.settings.home_look_neon = (neon == 1);
-        for (int hl = 0; hl < 12; ++hl) {
+    for (int gt = 0; gt < piko::kGlassThemeCount; ++gt) {
+        st.settings.glass_theme = static_cast<piko::GlassTheme>(gt);
+        for (int hl = 0; hl < piko::kHomeLookCount; ++hl) {
             st.settings.home_look = static_cast<piko::HomeLook>(hl);
-            st.settings.accent_theme = static_cast<piko::AccentTheme>(hl % 5);
             piko::draw_island(dc, st, w + 56.0f, h + 42.0f, 28.0f, &hits);
             assert(!hits.empty());
         }
     }
+    st.settings.glass_theme = piko::GlassTheme::Black;
+    st.settings.top_offset_px = 0;
     st.settings.top_offset_mode = 0;
     st.was_compact_transition = false;
     auto sv0 = piko::compute_shell_visuals(st, w, h, 28.0f);
@@ -1461,7 +1702,9 @@ void test_controller_features_and_hitboxes() {
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
         piko::Point pt_size = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Size));
         ctrl.on_mouse_up(pt_size, pt_size);
-        const int piko_150_param = static_cast<int>(piko::ExpandedTab::Piko) * 4 + 3; // 1.50x
+        piko::Point pt_pdrop = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSizeDropdown, static_cast<int>(piko::ExpandedTab::Piko));
+        ctrl.on_mouse_up(pt_pdrop, pt_pdrop);
+        const int piko_150_param = static_cast<int>(piko::ExpandedTab::Piko) * 5 + 3; // 1.50x
         piko::Point pt_ps = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTabScale, piko_150_param);
         ctrl.on_mouse_up(pt_ps, pt_ps);
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
@@ -1522,11 +1765,12 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_mouse_up(pt_cl_last, pt_cl_last);
         assert(ctrl.snapshot().chat_sessions.size() == 1);
 
-        // Quiet mode suppresses AI desktop reply notification; disabling restores it
-        piko::Point pt_modes = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Modes));
-        ctrl.on_mouse_up(pt_modes, pt_modes);
+        // Quiet mode (now inside Settings > General) suppresses AI desktop reply notification; disabling restores it
+        ctrl.open_settings();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
-        piko::Point pt_qt = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleQuiet);
+        piko::Point pt_gq1 = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::General));
+        ctrl.on_mouse_up(pt_gq1, pt_gq1);
+        piko::Point pt_qt = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 1);
         ctrl.on_mouse_up(pt_qt, pt_qt);
         assert(ctrl.snapshot().settings.quiet_mode);
         piko::Point pt_pk3 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Piko));
@@ -1539,10 +1783,9 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_key_special(2, false);
         assert(plat.notify_count == n_before_quiet);
 
-        piko::Point pt_modes2 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Modes));
-        ctrl.on_mouse_up(pt_modes2, pt_modes2);
+        ctrl.open_settings();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
-        piko::Point pt_qt2 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleQuiet);
+        piko::Point pt_qt2 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 1);
         ctrl.on_mouse_up(pt_qt2, pt_qt2);
         assert(!ctrl.snapshot().settings.quiet_mode);
         piko::Point pt_pk4 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Piko));
@@ -1554,34 +1797,48 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_key_special(2, false);
         assert(plat.notify_count == n_before_quiet + 1);
 
-        // Cleaned Horizon verification: no Screen AI / Ekran AI hint rendered
-        piko::AppState hs = ctrl.snapshot();
-        hs.mode = piko::IslandMode::Expanded;
-        hs.active_tab = piko::ExpandedTab::Home;
-        hs.settings.home_look = piko::HomeLook::Horizon;
-        hs.media.active = true;
-        hs.media.title = "Horizon Song";
-        piko::compute_target_geometry(hs, w, h, r);
-        hs.width_spring.snap(w);
-        hs.height_spring.snap(h);
-        hs.radius_spring.snap(r);
-        dc.drawn_texts.clear();
-        dc.capture_draws = true;
-        piko::draw_island(dc, hs, w + 56.0f, h + 42.0f, 28.0f, &hits);
-        dc.capture_draws = false;
-        for (const auto& txt : dc.drawn_texts) {
-            assert(txt.find("Screen AI") == std::string::npos);
-            assert(txt.find("Ekran AI") == std::string::npos);
+        // Monolith has top Piko eye mascot hitbox; Orbit advances smooth 60fps seconds
+        piko::AppState ms = ctrl.snapshot();
+        ms.mode = piko::IslandMode::Expanded;
+        ms.active_tab = piko::ExpandedTab::Home;
+        ms.settings.home_look = piko::HomeLook::Monolith;
+        piko::compute_target_geometry(ms, w, h, r);
+        ms.width_spring.snap(w);
+        ms.height_spring.snap(h);
+        ms.radius_spring.snap(r);
+        piko::draw_island(dc, ms, w + 56.0f, h + 42.0f, 28.0f, &hits);
+        bool monolith_has_eyes = false;
+        for (const auto& hr : hits) {
+            if (hr.action == piko::HitAction::PokeMascot) monolith_has_eyes = true;
         }
+        assert(monolith_has_eyes);
 
-        // Settings > General: 32px (macOS Notch) top offset pill & oval geometry
+        // Settings > General: smooth 0..32px Top Position slider drag to 32px
         ctrl.open_settings();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
         piko::Point pt_gen_off = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::General));
         ctrl.on_mouse_up(pt_gen_off, pt_gen_off);
-        piko::Point pt_top32 = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTopOffset, 4);
-        ctrl.on_mouse_up(pt_top32, pt_top32);
-        assert(ctrl.snapshot().settings.top_offset_mode == 4);
+        {
+            piko::AppState gsnap = ctrl.snapshot();
+            float gw = 0, gh = 0, gr = 0;
+            piko::compute_target_geometry(gsnap, gw, gh, gr);
+            ctrl.render(dc, gw + 56.0f, gh + 42.0f);
+            std::vector<piko::HitRegion> ghits;
+            gsnap.width_spring.snap(gw);
+            gsnap.height_spring.snap(gh);
+            gsnap.radius_spring.snap(gr);
+            piko::draw_island(dc, gsnap, gw + 56.0f, gh + 42.0f, 28.0f, &ghits);
+            piko::Rect tr{};
+            for (const auto& hr : ghits) {
+                if (hr.action == piko::HitAction::TopOffsetSliderTrack) { tr = hr.rect; break; }
+            }
+            assert(tr.w > 20.0f);
+            piko::Point right_edge{tr.x + tr.w - 1.0f, tr.y + tr.h * 0.5f};
+            ctrl.on_mouse_down(right_edge);
+            ctrl.on_mouse_move(right_edge);
+            ctrl.on_mouse_up(right_edge, right_edge);
+        }
+        assert(ctrl.snapshot().settings.top_offset_px == 32);
         piko::AppState ts = ctrl.snapshot();
         ts.was_compact_transition = false;
         piko::compute_target_geometry(ts, w, h, r);
@@ -1608,6 +1865,727 @@ void test_ipc_single_instance() {
     srv.stop();
 }
 
+void test_qr_and_file_share() {
+    auto qr = piko::encode_qr_text("http://192.168.1.50:54321/d/abc123/test.pdf");
+    assert(qr.valid());
+    assert(qr.size >= 29);
+    // Top-left 7x7 finder pattern corners must be dark
+    assert(qr.get(0, 0) && qr.get(6, 0) && qr.get(0, 6) && qr.get(6, 6));
+    assert(!qr.get(1, 1));
+    assert(qr.get(3, 3));
+
+    fs::path tmp = fs::temp_directory_path() / "piko_share_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+    std::string fpath = (tmp / "hello.txt").string();
+    piko::write_text_file(fpath, "PikoSharePayload", false);
+
+    piko::FileShareServer fsrv;
+    std::string url, err;
+    assert(fsrv.start(fpath, nullptr, url, err));
+    assert(fsrv.active());
+    assert(fsrv.port() > 0);
+    assert(url.find("/d/") != std::string::npos);
+    fsrv.stop();
+    assert(!fsrv.active());
+    fs::remove_all(tmp, ec);
+}
+
+void test_gmail_auto_alert_popup() {
+    fs::path tmp = fs::temp_directory_path() / "piko_island_test_mail_alert";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+
+    // Pre-configure Gmail account (including trailing whitespace to verify sanitization) so startup baseline sync runs cleanly
+    piko::Settings cfg;
+    cfg.language_chosen = true;
+    cfg.gmail_email = " test@gmail.com ";
+    cfg.gmail_app_password = "abcd efgh ijkl mnop";
+    cfg.sound_enabled = true;
+    cfg.quiet_mode = false;
+    piko::save_settings(tmp.string(), cfg);
+
+    DummyPlatform plat;
+    plat.cfg_dir = tmp.string();
+    plat.use_custom_gmail = true;
+
+    piko::MailMessage m1;
+    m1.thread_id_hex = "aaa111";
+    m1.message_id = "<m1@gmail.com>";
+    m1.sender_name = "Old Sender";
+    m1.sender_email = "old@example.com";
+    m1.subject = "Initial Mail";
+    m1.unread = true;
+    m1.timestamp_epoch = 1798000000;
+
+    plat.custom_gmail_result = piko::GmailFetchResult{};
+    plat.custom_gmail_result.ok = true;
+    plat.custom_gmail_result.unread_count = 1;
+    plat.custom_gmail_result.today_unread = 1;
+    plat.custom_gmail_result.recent = {m1};
+
+    piko::AppController ctrl(&plat);
+    ctrl.init();
+    // 1. Startup baseline sync MUST connect & populate recent mails automatically without staying stuck in loading
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(!ctrl.snapshot().mail_alert_active);
+    assert(!ctrl.snapshot().mail.loading);
+    assert(ctrl.snapshot().mail.connected);
+    assert(ctrl.snapshot().mail.recent.size() == 1);
+
+    // 2. Second sync with a NEW unread email automatically pops IslandMode::MailAlert
+    piko::MailMessage m2;
+    m2.thread_id_hex = "bbb222";
+    m2.message_id = "<m2@gmail.com>";
+    m2.sender_name = "Zeynep Demir";
+    m2.sender_email = "zeynep@example.com";
+    m2.subject = "Toplantı bağlantısı";
+    m2.unread = true;
+    m2.timestamp_epoch = 1798000060;
+
+    plat.custom_gmail_result.unread_count = 2;
+    plat.custom_gmail_result.today_unread = 2;
+    plat.custom_gmail_result.recent = {m2, m1};
+
+    ctrl.refresh_gmail();
+    {
+        auto st = ctrl.snapshot();
+        assert(st.mode == piko::IslandMode::MailAlert);
+        assert(st.mail_alert_active);
+        assert(st.mail_alert_msg.thread_id_hex == "bbb222");
+        assert(st.mail_alert_msg.sender_name == "Zeynep Demir");
+        assert(st.mail_alert_ttl > 7.0);
+        assert(plat.sound_count == 0);
+    }
+
+    // Geometry target check for MailAlert
+    {
+        auto st = ctrl.snapshot();
+        float mw = 0, mh = 0, mr = 0;
+        piko::compute_target_geometry(st, mw, mh, mr);
+        assert(mw == 396.0f && mh == 84.0f && mr == 24.0f);
+    }
+
+    // Let springs settle, render MailAlert, and verify clicking card opens exact Gmail URL & returns to Idle
+    for (int i = 0; i < 40; ++i) ctrl.on_tick(0.016);
+    DummyCanvas nc;
+    ctrl.render(nc, 500.0f, 160.0f);
+    auto st_settled = ctrl.snapshot();
+    assert(st_settled.mode == piko::IslandMode::MailAlert);
+
+    // Click center of the MailAlert pill -> opens exact Gmail message URL & collapses to Idle
+    plat.last_opened_url.clear();
+    ctrl.on_mouse_down({250.0f, 45.0f});
+    ctrl.on_mouse_up({250.0f, 45.0f}, {960.0f, 45.0f});
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(!ctrl.snapshot().mail_alert_active);
+    assert(plat.last_opened_url.find("#all/bbb222") != std::string::npos);
+
+    // 3. Another new mail arrives -> verify auto-dismiss after TTL expires
+    piko::MailMessage m3;
+    m3.thread_id_hex = "ccc333";
+    m3.message_id = "<m3@gmail.com>";
+    m3.sender_name = "Ali";
+    m3.subject = "Yeni fatura";
+    m3.unread = true;
+    plat.custom_gmail_result.unread_count = 3;
+    plat.custom_gmail_result.recent = {m3, m2, m1};
+    ctrl.refresh_gmail();
+    assert(ctrl.snapshot().mode == piko::IslandMode::MailAlert);
+
+    // Hovering pauses countdown; leaving resumes and auto-collapses back to Idle after 8s
+    ctrl.on_mouse_move({250.0f, 45.0f});
+    double ttl_before = ctrl.snapshot().mail_alert_ttl;
+    for (int i = 0; i < 20; ++i) ctrl.on_tick(0.05);
+    assert(ctrl.snapshot().mail_alert_ttl == ttl_before);
+    ctrl.on_mouse_leave();
+    for (int i = 0; i < 180; ++i) ctrl.on_tick(0.05);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(!ctrl.snapshot().mail_alert_active);
+
+    ctrl.shutdown();
+    fs::remove_all(tmp, ec);
+}
+
+void test_mega_update_features() {
+    fs::path tmp = fs::temp_directory_path() / "piko_mega_update_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+
+    piko::Settings cfg;
+    cfg.language_chosen = true;
+    cfg.language = piko::Language::EN;
+    cfg.hover_to_expand = false;
+    cfg.gmail_email = "idle.test@gmail.com";
+    cfg.gmail_app_password = "abcd efgh ijkl mnop";
+    piko::save_settings(tmp.string(), cfg);
+
+    DummyPlatform plat;
+    plat.cfg_dir = tmp.string();
+    plat.home = tmp.string();
+    plat.use_custom_gmail = true;
+    piko::MailMessage init_m;
+    init_m.thread_id_hex = "111aaa";
+    init_m.sender_name = "Init";
+    init_m.subject = "Baseline";
+    init_m.unread = true;
+    plat.custom_gmail_result.ok = true;
+    plat.custom_gmail_result.unread_count = 1;
+    plat.custom_gmail_result.today_unread = 1;
+    plat.custom_gmail_result.recent = {init_m};
+
+    piko::AppController ctrl(&plat);
+    ctrl.init();
+    DummyCanvas dc;
+
+    // 1. Gmail IMAP IDLE watcher started on init; instant IDLE raw FETCH triggers immediate MailAlert without duplicate
+    assert(plat.idle_watcher_starts == 1 && plat.idle_watcher_cb != nullptr);
+    piko::MailMessage push_m;
+    push_m.thread_id_hex = "222bbb";
+    push_m.sender_name = "Instant Sender";
+    push_m.subject = "Push Mail via IDLE";
+    push_m.unread = true;
+    plat.custom_gmail_result.unread_count = 2;
+    plat.custom_gmail_result.today_unread = 2;
+    plat.custom_gmail_result.recent = {push_m, init_m};
+    const std::string raw_idle_fetch =
+        "* 42 FETCH (UID 9001 FLAGS () X-GM-THRID 2239419 INTERNALDATE \"29-Dec-2026 21:15:00 +0300\" "
+        "BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)] {96}\r\n"
+        "From: Instant Sender <instant@example.com>\r\n"
+        "Subject: Push Mail via IDLE\r\n"
+        "Message-ID: <push1@example.com>\r\n"
+        "\r\n)\r\nA10 OK Success\r\n";
+    plat.idle_watcher_cb(raw_idle_fetch);
+    assert(ctrl.snapshot().mode == piko::IslandMode::MailAlert);
+    assert(ctrl.snapshot().mail_alert_msg.sender_name == "Instant Sender");
+    assert(ctrl.snapshot().mail_alert_msg.subject == "Push Mail via IDLE");
+    assert(plat.sound_count == 0);
+
+    // 2. Collapsible Language Dropdown in Settings -> General
+    ctrl.open_settings();
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    assert(!ctrl.snapshot().lang_dropdown_open);
+    piko::Point pt_ld = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleLangDropdown);
+    ctrl.on_mouse_up(pt_ld, pt_ld);
+    assert(ctrl.snapshot().lang_dropdown_open);
+    piko::Point pt_tr = render_and_find_hit(ctrl, dc, piko::HitAction::SelectLanguage, static_cast<int>(piko::Language::TR));
+    ctrl.on_mouse_up(pt_tr, pt_tr);
+    assert(!ctrl.snapshot().lang_dropdown_open);
+    assert(ctrl.snapshot().settings.language == piko::Language::TR);
+
+    // 3. Editable Global Shortcut + macOS-style Confirmation Modal (Yes & No)
+    piko::Point pt_sc = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Shortcuts));
+    ctrl.on_mouse_up(pt_sc, pt_sc);
+    piko::Point pt_hk2 = render_and_find_hit(ctrl, dc, piko::HitAction::StartRecordHotkey, 2);
+    ctrl.on_mouse_up(pt_hk2, pt_hk2);
+    assert(ctrl.is_recording_hotkey() && ctrl.snapshot().recording_hotkey_id == 2);
+    ctrl.on_hotkey_record_key(piko::kModCtrl | piko::kModShift, 'K');
+    assert(!ctrl.is_recording_hotkey() && ctrl.snapshot().confirm_hotkey_open);
+    assert(ctrl.snapshot().confirm_hotkey_id == 2);
+    assert(ctrl.snapshot().confirm_hotkey_binding.vk == 'K');
+    int hk_calls_before = plat.update_hotkeys_calls;
+    piko::Point pt_yes = render_and_find_hit(ctrl, dc, piko::HitAction::ConfirmHotkeyYes);
+    ctrl.on_mouse_up(pt_yes, pt_yes);
+    assert(!ctrl.snapshot().confirm_hotkey_open);
+    assert(plat.update_hotkeys_calls == hk_calls_before + 1);
+    assert(ctrl.snapshot().settings.hotkeys[1].vk == 'K');
+    assert(piko::load_settings(tmp.string()).hotkeys[1].vk == 'K');
+
+    // Also test Cancel (No) keeps existing binding untouched
+    piko::Point pt_hk3 = render_and_find_hit(ctrl, dc, piko::HitAction::StartRecordHotkey, 3);
+    ctrl.on_mouse_up(pt_hk3, pt_hk3);
+    ctrl.on_hotkey_record_key(piko::kModAlt, 'Q');
+    assert(ctrl.snapshot().confirm_hotkey_open);
+    piko::Point pt_no = render_and_find_hit(ctrl, dc, piko::HitAction::ConfirmHotkeyNo);
+    ctrl.on_mouse_up(pt_no, pt_no);
+    assert(!ctrl.snapshot().confirm_hotkey_open);
+    assert(ctrl.snapshot().settings.hotkeys[2].vk == 0); // unchanged default
+
+    // 4. Tray Wi-Fi QR (Same Network / Different Network) & Email (no Bluetooth, no 4G/5G label)
+    std::string fpath = (tmp / "demo.pdf").string();
+    piko::write_text_file(fpath, "PDFPayload", false);
+    ctrl.on_files_dropped({fpath});
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Tray);
+    {
+        piko::AppState trs = ctrl.snapshot();
+        float tw = 0, th = 0, tr = 0;
+        piko::compute_target_geometry(trs, tw, th, tr);
+        trs.width_spring.snap(tw);
+        trs.height_spring.snap(th);
+        trs.radius_spring.snap(tr);
+        std::vector<piko::HitRegion> trhits;
+        dc.drawn_texts.clear();
+        dc.capture_draws = true;
+        piko::draw_island(dc, trs, tw + 56.0f, th + 42.0f, 28.0f, &trhits);
+        dc.capture_draws = false;
+        bool saw_same = false, saw_diff = false;
+        for (const auto& txt : dc.drawn_texts) {
+            assert(txt.find("Bluetooth") == std::string::npos);
+            assert(txt.find("4G/5G") == std::string::npos);
+            if (txt == "Aynı Ağ (Hızlı)") saw_same = true;
+            if (txt == "Farklı Ağ (Yavaş)") saw_diff = true;
+        }
+        assert(saw_same && saw_diff);
+    }
+    piko::Point pt_net = render_and_find_hit(ctrl, dc, piko::HitAction::TraySetQrNetworkMode, 1);
+    ctrl.on_mouse_up(pt_net, pt_net);
+    assert(ctrl.snapshot().tray.qr_internet_mode);
+    assert(plat.last_uploaded_file == fpath);
+    assert(ctrl.snapshot().tray.qr_active && ctrl.snapshot().tray.qr_url == "https://litter.catbox.moe/mock123.txt");
+    assert(ctrl.snapshot().tray.qr_size >= 21);
+
+    piko::Point pt_em_tab = render_and_find_hit(ctrl, dc, piko::HitAction::TraySetMode, 1);
+    ctrl.on_mouse_up(pt_em_tab, pt_em_tab);
+    assert(ctrl.snapshot().tray.mode == piko::TrayShareMode::Email);
+
+    // 4b. Redesigned Clock tab has zero mascot hitbox & cleanly supports Timer + Stopwatch modes
+    piko::Point pt_clk = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Clock));
+    ctrl.on_mouse_up(pt_clk, pt_clk);
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    {
+        piko::AppState cs = ctrl.snapshot();
+        float cw = 0, ch = 0, cr = 0;
+        piko::compute_target_geometry(cs, cw, ch, cr);
+        cs.width_spring.snap(cw);
+        cs.height_spring.snap(ch);
+        cs.radius_spring.snap(cr);
+        std::vector<piko::HitRegion> chits;
+        piko::draw_island(dc, cs, cw + 56.0f, ch + 42.0f, 28.0f, &chits);
+        for (const auto& hr : chits) {
+            assert(hr.action != piko::HitAction::PokeMascot);
+        }
+        piko::Point pt_sw = render_and_find_hit(ctrl, dc, piko::HitAction::ClockSelectMode, 1);
+        ctrl.on_mouse_up(pt_sw, pt_sw);
+        assert(ctrl.snapshot().clock_stopwatch_mode);
+        piko::Point pt_tm0 = render_and_find_hit(ctrl, dc, piko::HitAction::ClockSelectMode, 0);
+        ctrl.on_mouse_up(pt_tm0, pt_tm0);
+        assert(!ctrl.snapshot().clock_stopwatch_mode);
+    }
+
+    // 5. Remember last active tab when opening Idle with music playing alone vs Split Dual-Island (Timer + Music)
+    piko::Point pt_wth = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Weather));
+    ctrl.on_mouse_up(pt_wth, pt_wth);
+    assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Weather);
+    piko::MediaInfo m;
+    m.active = true;
+    m.playing = true;
+    m.title = "Dual Island Song";
+    m.artist = "Artist";
+    m.player = "Spotify";
+    plat.next_media_poll = m;
+    ctrl.on_media_update(m);
+    ctrl.toggle_expand(); // collapse to Idle while Music plays (NO timer)
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(!piko::idle_split_music_active(ctrl.snapshot()));
+    {
+        // Clicking Idle pill while Music plays MUST restore Weather (last active tab), NOT Music
+        piko::Point pt_idle = render_and_find_hit(ctrl, dc, piko::HitAction::ExpandIsland);
+        ctrl.on_mouse_down(pt_idle);
+        ctrl.on_mouse_up(pt_idle, pt_idle);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Weather);
+    }
+
+    // Now start Timer alongside Music -> Split Dual-Island mode activates!
+    ctrl.on_hotkey(piko::HotkeyId::ToggleTimer); // starts timer
+    ctrl.toggle_expand(); // collapse to Idle
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    {
+        auto s = ctrl.snapshot();
+        assert(s.mode == piko::IslandMode::Idle);
+        assert(piko::idle_split_music_active(s));
+        auto sv = ctrl.shell_visuals();
+        assert(sv.split_music_bubble && sv.split_gap == 8.0f);
+        assert(sv.pill_w > sv.split_main_w + 20.0f);
+
+        // Clicking detached circular Music bubble opens Music tab directly
+        piko::Point pt_bub = render_and_find_hit(ctrl, dc, piko::HitAction::SplitMusicBubble);
+        ctrl.on_mouse_down(pt_bub);
+        ctrl.on_mouse_up(pt_bub, pt_bub);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Music);
+
+        // Collapse again and click main Timer pill -> opens Clock tab directly
+        ctrl.toggle_expand();
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        piko::Point pt_tm = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Clock));
+        ctrl.on_mouse_down(pt_tm);
+        ctrl.on_mouse_up(pt_tm, pt_tm);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Clock);
+    }
+
+    ctrl.shutdown();
+    assert(plat.idle_watcher_stops >= 1);
+    fs::remove_all(tmp, ec);
+}
+
+void test_v6_themes_minimal_clock_and_hwinfo() {
+    // 1. Binary HWiNFO Shared Memory v2 parser (both v6 264/316 and v7/v8 392/460 element strides)
+    auto build_hwinfo_blob = [](uint32_t sens_sz, uint32_t read_sz) {
+        std::vector<uint8_t> buf(sizeof(piko::HwinfoSharedMemHeader) + sens_sz * 3 + read_sz * 6, 0);
+        piko::HwinfoSharedMemHeader hdr {};
+        hdr.signature = piko::kHwinfoMagic;
+        hdr.version = 1;
+        hdr.revision = 1;
+        hdr.poll_time = 1798000000;
+        hdr.offset_sensor_section = static_cast<uint32_t>(sizeof(hdr));
+        hdr.size_sensor_element = sens_sz;
+        hdr.num_sensor_elements = 3;
+        hdr.offset_reading_section = hdr.offset_sensor_section + sens_sz * 3;
+        hdr.size_reading_element = read_sz;
+        hdr.num_reading_elements = 6;
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+
+        auto put_sensor = [&](uint32_t idx, const char* name) {
+            piko::HwinfoSensorElementBase s {};
+            s.sensor_id = idx + 1;
+            std::snprintf(s.name_orig, sizeof(s.name_orig), "%s", name);
+            std::snprintf(s.name_user, sizeof(s.name_user), "%s", name);
+            std::memcpy(buf.data() + hdr.offset_sensor_section + idx * sens_sz, &s, sizeof(s));
+        };
+        auto put_reading = [&](uint32_t idx, uint32_t type, uint32_t sidx, const char* label, const char* unit, double val) {
+            piko::HwinfoReadingElementBase r {};
+            r.reading_type = type;
+            r.sensor_index = sidx;
+            r.reading_id = idx + 100;
+            std::snprintf(r.label_orig, sizeof(r.label_orig), "%s", label);
+            std::snprintf(r.label_user, sizeof(r.label_user), "%s", label);
+            std::snprintf(r.unit, sizeof(r.unit), "%s", unit);
+            r.value = val;
+            std::memcpy(buf.data() + hdr.offset_reading_section + idx * read_sz, &r, sizeof(r));
+        };
+
+        put_sensor(0, "CPU [#0]: AMD Ryzen 7 7800X3D: Enhanced");
+        put_sensor(1, "GPU [#0]: Intel UHD Graphics");
+        put_sensor(2, "GPU [#1]: NVIDIA GeForce RTX 4080");
+
+        put_reading(0, piko::kHwinfoTypeUsage, 0, "Total CPU Usage", "%", 41.6);
+        put_reading(1, piko::kHwinfoTypeTemp, 0, "CPU (Tctl/Tdie)", "C", 58.2);
+        put_reading(2, piko::kHwinfoTypeUsage, 1, "GPU Core Load", "%", 5.0);
+        put_reading(3, piko::kHwinfoTypeTemp, 1, "GPU Temperature", "C", 40.0);
+        put_reading(4, piko::kHwinfoTypeUsage, 2, "GPU Core Load", "%", 67.4);
+        put_reading(5, piko::kHwinfoTypeTemp, 2, "GPU Temperature", "C", 64.3);
+        return buf;
+    };
+
+    for (auto strides : std::vector<std::pair<uint32_t, uint32_t>>{{264u, 316u}, {392u, 460u}}) {
+        auto blob = build_hwinfo_blob(strides.first, strides.second);
+        piko::HardwareStats st;
+        assert(piko::parse_hwinfo_shared_mem(blob.data(), blob.size(), st));
+        assert(st.hwinfo_connected);
+        assert(st.has_cpu_usage && st.cpu_usage_pct == 42);
+        assert(st.has_cpu_temp && st.cpu_temp_c == 58);
+        assert(st.has_gpu_usage && st.gpu_usage_pct == 67);
+        assert(st.has_gpu_temp && st.gpu_temp_c == 64);
+    }
+    {
+        uint8_t bad[64] {};
+        piko::HardwareStats st;
+        assert(!piko::parse_hwinfo_shared_mem(bad, sizeof(bad), st));
+        assert(!st.hwinfo_connected);
+    }
+
+    // 2. Controller integration: Minimal Clock tab, Orbit 60fps tick, Hardware Settings tab & 3-Island compact mode
+    fs::path tmp = fs::temp_directory_path() / "piko_v6_hwinfo_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+
+    piko::Settings cfg;
+    cfg.language_chosen = true;
+    cfg.language = piko::Language::TR;
+    cfg.hover_to_expand = true;
+    piko::save_settings(tmp.string(), cfg);
+
+    DummyPlatform plat;
+    plat.cfg_dir = tmp.string();
+    plat.home = tmp.string();
+    plat.mock_hw_ok = true;
+    plat.mock_hw_stats.hwinfo_connected = true;
+    plat.mock_hw_stats.native_active = true;
+    plat.mock_hw_stats.gpu_name = "RTX 3060";
+    plat.mock_hw_stats.has_cpu_usage = true;
+    plat.mock_hw_stats.cpu_usage_pct = 42;
+    plat.mock_hw_stats.has_cpu_temp = true;
+    plat.mock_hw_stats.cpu_temp_c = 58;
+    plat.mock_hw_stats.has_gpu_usage = true;
+    plat.mock_hw_stats.gpu_usage_pct = 67;
+    plat.mock_hw_stats.has_gpu_temp = true;
+    plat.mock_hw_stats.gpu_temp_c = 64;
+
+    piko::AppController ctrl(&plat);
+    ctrl.init();
+    DummyCanvas dc;
+
+    // 2a. Ultra-Minimal Clock tab (Timer & Stopwatch): no 100%, no 0s, no Hazir, no wall-clock next to Hizli Sureler
+    ctrl.on_hotkey(piko::HotkeyId::ToggleExpand);
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    piko::Point pt_clk = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Clock));
+    ctrl.on_mouse_up(pt_clk, pt_clk);
+    for (int mode_i = 0; mode_i < 2; ++mode_i) {
+        piko::Point pt_m = render_and_find_hit(ctrl, dc, piko::HitAction::ClockSelectMode, mode_i);
+        ctrl.on_mouse_up(pt_m, pt_m);
+        piko::AppState cs = ctrl.snapshot();
+        float cw = 0, ch = 0, cr = 0;
+        piko::compute_target_geometry(cs, cw, ch, cr);
+        cs.width_spring.snap(cw);
+        cs.height_spring.snap(ch);
+        cs.radius_spring.snap(cr);
+        std::vector<piko::HitRegion> chits;
+        dc.drawn_texts.clear();
+        dc.capture_draws = true;
+        piko::draw_island(dc, cs, cw + 56.0f, ch + 42.0f, 28.0f, &chits);
+        dc.capture_draws = false;
+        for (const auto& t : dc.drawn_texts) {
+            assert(t != "100%");
+            assert(t != "0s");
+            assert(t != "Hazır");
+            assert(t != "Ready");
+            assert(t.find("Seans") == std::string::npos);
+        }
+        for (const auto& hr : chits) {
+            assert(hr.action != piko::HitAction::PokeMascot);
+        }
+    }
+
+    // 2b. Settings > Hardware tab toggles (no CPU °C, no bottom explanation text) & Detached Compact Hardware Side Pill
+    ctrl.open_settings();
+    ctrl.on_mouse_move({350.0f, 150.0f});
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    piko::Point pt_hw_tab = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Hardware));
+    ctrl.on_mouse_up(pt_hw_tab, pt_hw_tab);
+    assert(ctrl.snapshot().settings_tab == piko::SettingsTab::Hardware);
+    assert(ctrl.snapshot().hw.hwinfo_connected && ctrl.snapshot().hw.gpu_temp_c == 64);
+    {
+        piko::AppState hs = ctrl.snapshot();
+        float hw = 0, hh = 0, hr_r = 0;
+        piko::compute_target_geometry(hs, hw, hh, hr_r);
+        hs.width_spring.snap(hw); hs.height_spring.snap(hh); hs.radius_spring.snap(hr_r);
+        std::vector<piko::HitRegion> hhits;
+        dc.drawn_texts.clear();
+        dc.capture_draws = true;
+        piko::draw_island(dc, hs, hw + 56.0f, hh + 42.0f, 28.0f, &hhits);
+        dc.capture_draws = false;
+        for (const auto& hr : hhits) {
+            assert(!(hr.action == piko::HitAction::ToggleHwSetting && hr.param == 2));
+        }
+        for (const auto& t : dc.drawn_texts) {
+            assert(t != "CPU °C");
+            assert(t.find("CPU Sıcaklığı") == std::string::npos);
+            assert(t.find("CPU Temp") == std::string::npos);
+            assert(t.find("Görev Yöneticisi") == std::string::npos);
+            assert(t.find("Task Manager") == std::string::npos);
+        }
+    }
+    assert(plat.sound_count == 0);
+
+    // Verify v5.0 default: Hardware mini-island ON & Left; test Right switch + hover/click + Left triple island
+    assert(ctrl.snapshot().settings.hw_show_island && ctrl.snapshot().settings.hw_on_left);
+    piko::Point pt_right = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleHwSetting, 5);
+    ctrl.on_mouse_up(pt_right, pt_right);
+    assert(!ctrl.snapshot().settings.hw_on_left);
+
+    // Collapse to Idle -> verify detached Hardware Side Pill on Right (native CPU% + GPU% + GPU°C)
+    ctrl.toggle_expand();
+    ctrl.on_mouse_leave();
+    for (int i = 0; i < 120; ++i) ctrl.on_tick(1.0 / 120.0);
+    {
+        auto s = ctrl.snapshot();
+        assert(s.mode == piko::IslandMode::Idle);
+        assert(piko::hw_island_active(s));
+        auto sv = ctrl.shell_visuals();
+        assert(sv.hw_pill_visible && sv.hw_pill_w >= 110.0f);
+        assert(sv.hw_pill_x > sv.split_main_x + sv.split_main_w);
+
+        // Hovering the Hardware side pill must NOT auto-expand prematurely
+        piko::Point pt_hwp = render_and_find_hit(ctrl, dc, piko::HitAction::OpenHardwareSettings);
+        ctrl.on_mouse_move(pt_hwp);
+        for (int i = 0; i < 30; ++i) ctrl.on_tick(1.0 / 60.0);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+
+        // Clicking the Hardware side pill opens Settings > Hardware directly
+        ctrl.on_mouse_down(pt_hwp);
+        ctrl.on_mouse_up(pt_hwp, pt_hwp);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Settings);
+        assert(ctrl.snapshot().settings_tab == piko::SettingsTab::Hardware);
+    }
+
+    // Switch Hardware pill to Left side & start Timer + Music -> verify 3-Island simultaneous compact mode!
+    ctrl.on_mouse_move({350.0f, 150.0f});
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    piko::Point pt_left = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleHwSetting, 6);
+    ctrl.on_mouse_up(pt_left, pt_left);
+    assert(ctrl.snapshot().settings.hw_on_left);
+
+    piko::MediaInfo m;
+    m.active = true;
+    m.playing = true;
+    m.title = "Triple Island";
+    m.artist = "Artist";
+    m.player = "Spotify";
+    plat.next_media_poll = m;
+    ctrl.on_media_update(m);
+    ctrl.on_hotkey(piko::HotkeyId::ToggleTimer);
+    ctrl.toggle_expand();
+    ctrl.on_mouse_leave();
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    {
+        auto s = ctrl.snapshot();
+        assert(s.mode == piko::IslandMode::Idle);
+        assert(piko::idle_split_music_active(s) && piko::hw_island_active(s));
+        auto sv = ctrl.shell_visuals();
+        assert(sv.split_music_bubble && sv.hw_pill_visible);
+        // Order on Left mode: [Hardware Pill] [gap] [Main Timer Pill] [gap] [Music Circle]
+        assert(sv.hw_pill_x + sv.hw_pill_w < sv.split_main_x);
+        assert(sv.split_main_x + sv.split_main_w < sv.split_music_x);
+    }
+
+    // 2c. Music tab right-corner Volume Slider (drag, mute toggle, wheel scroll, right of transport)
+    {
+        ctrl.on_hotkey(piko::HotkeyId::ToggleExpand);
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        piko::Point pt_mus = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Music));
+        ctrl.on_mouse_up(pt_mus, pt_mus);
+        for (int i = 0; i < 60; ++i) ctrl.on_tick(1.0 / 60.0);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Music);
+
+        piko::AppState ms = ctrl.snapshot();
+        float mw = 0, mh = 0, mr = 0;
+        piko::compute_target_geometry(ms, mw, mh, mr);
+        ms.width_spring.snap(mw); ms.height_spring.snap(mh); ms.radius_spring.snap(mr);
+        std::vector<piko::HitRegion> mhits;
+        piko::draw_island(dc, ms, mw + 56.0f, mh + 42.0f, 28.0f, &mhits);
+        piko::Rect next_r{}, mute_r{}, track_r{};
+        bool got_next = false, got_mute = false, got_track = false;
+        for (const auto& hr : mhits) {
+            if (hr.action == piko::HitAction::MediaNext) { next_r = hr.rect; got_next = true; }
+            if (hr.action == piko::HitAction::VolumeToggleMute) { mute_r = hr.rect; got_mute = true; }
+            if (hr.action == piko::HitAction::VolumeSliderTrack) { track_r = hr.rect; got_track = true; }
+        }
+        assert(got_next && got_mute && got_track);
+        // Volume bar MUST sit to the right of MediaNext transport button and flush to the right side
+        assert(mute_r.x > next_r.x + next_r.w);
+        assert(track_r.x > mute_r.x);
+
+        // Render via controller so hit_regions_ are live, then drag volume to ~80%
+        ctrl.render(dc, mw + 56.0f, mh + 42.0f);
+        piko::Point pt_vstart{track_r.x + track_r.w * 0.25f, track_r.y + track_r.h * 0.5f};
+        piko::Point pt_vend{track_r.x + track_r.w * 0.80f, track_r.y + track_r.h * 0.5f};
+        ctrl.on_mouse_down(pt_vstart);
+        assert(ctrl.snapshot().dragging_volume_slider);
+        ctrl.on_mouse_move(pt_vend);
+        ctrl.on_mouse_up(pt_vend, pt_vend);
+        assert(!ctrl.snapshot().dragging_volume_slider);
+        assert(std::fabs(ctrl.snapshot().system_volume - 0.80f) < 0.04f);
+        assert(plat.set_volume_calls >= 2);
+        assert(std::fabs(plat.mock_volume - 0.80f) < 0.04f);
+
+        // Click mute icon -> mutes; click again -> unmutes
+        piko::Point pt_mute{mute_r.x + mute_r.w * 0.5f, mute_r.y + mute_r.h * 0.5f};
+        ctrl.on_mouse_down(pt_mute);
+        ctrl.on_mouse_up(pt_mute, pt_mute);
+        assert(ctrl.snapshot().system_muted && plat.mock_muted && plat.set_mute_calls >= 1);
+        ctrl.on_mouse_down(pt_mute);
+        ctrl.on_mouse_up(pt_mute, pt_mute);
+        assert(!ctrl.snapshot().system_muted && !plat.mock_muted);
+
+        // Mouse wheel over volume track adjusts by +5%
+        float before_scroll = ctrl.snapshot().system_volume;
+        ctrl.on_mouse_move(pt_vend);
+        ctrl.on_scroll(120.0f);
+        assert(ctrl.snapshot().system_volume > before_scroll + 0.03f);
+    }
+
+    // 2d. Home Layout rename ("Bölünmüş" / "Split"), music transport controls on ALL 6 Home layouts,
+    //     and collapse/expand animation glitch regression tests
+    {
+        // Verify Settings > Layout shows "Bölünmüş" (TR) and NOT "İsviçre Hat"
+        ctrl.open_settings();
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        piko::Point pt_lay = render_and_find_hit(ctrl, dc, piko::HitAction::SettingsTabSelect, static_cast<int>(piko::SettingsTab::Layout));
+        ctrl.on_mouse_up(pt_lay, pt_lay);
+        {
+            piko::AppState ls = ctrl.snapshot();
+            float lw = 0, lh = 0, lr = 0;
+            piko::compute_target_geometry(ls, lw, lh, lr);
+            ls.width_spring.snap(lw); ls.height_spring.snap(lh); ls.radius_spring.snap(lr);
+            std::vector<piko::HitRegion> lhits;
+            dc.drawn_texts.clear();
+            dc.capture_draws = true;
+            piko::draw_island(dc, ls, lw + 56.0f, lh + 42.0f, 28.0f, &lhits);
+            dc.capture_draws = false;
+            bool found_bolunmus = false;
+            for (const auto& t : dc.drawn_texts) {
+                if (t == "Bölünmüş") found_bolunmus = true;
+                assert(t != "İsviçre Hat" && t != "Swiss Rail");
+            }
+            assert(found_bolunmus);
+        }
+
+        // Verify ALL 6 Home layouts expose Prev / Play-Pause / Next controls when music is active
+        piko::Point pt_hm = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Home));
+        ctrl.on_mouse_up(pt_hm, pt_hm);
+        for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Home);
+        assert(ctrl.snapshot().media.active);
+
+        for (int hl = 0; hl < piko::kHomeLookCount; ++hl) {
+            piko::AppState hs = ctrl.snapshot();
+            hs.settings.home_look = static_cast<piko::HomeLook>(hl);
+            float hw = 0, hh = 0, hr_r = 0;
+            piko::compute_target_geometry(hs, hw, hh, hr_r);
+            hs.width_spring.snap(hw); hs.height_spring.snap(hh); hs.radius_spring.snap(hr_r);
+            std::vector<piko::HitRegion> hhits;
+            piko::draw_island(dc, hs, hw + 56.0f, hh + 42.0f, 28.0f, &hhits);
+            bool has_prev = false, has_play = false, has_next = false;
+            for (const auto& hr : hhits) {
+                if (hr.action == piko::HitAction::MediaPrev) has_prev = true;
+                if (hr.action == piko::HitAction::MediaPlayPause) has_play = true;
+                if (hr.action == piko::HitAction::MediaNext) has_next = true;
+            }
+            assert(has_prev && has_play && has_next);
+        }
+
+        // Verify clicking MediaNext directly on Home triggers "next" without leaving Home tab
+        plat.last_media_cmd.clear();
+        piko::Point pt_hn = render_and_find_hit(ctrl, dc, piko::HitAction::MediaNext);
+        ctrl.on_mouse_down(pt_hn);
+        ctrl.on_mouse_up(pt_hn, pt_hn);
+        assert(plat.last_media_cmd == "next");
+        assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Home);
+
+        // Animation glitch regression:
+        // (1) Mid-collapse from Expanded with hw_show_island=true MUST NOT split into tall twin boxes
+        piko::AppState anim_s = ctrl.snapshot();
+        anim_s.settings.hw_show_island = true;
+        anim_s.mode = piko::IslandMode::Idle;
+        anim_s.width_spring.snap(680.0f);
+        anim_s.height_spring.snap(260.0f);
+        anim_s.radius_spring.snap(26.0f);
+        auto sv_col = piko::compute_shell_visuals(anim_s, 840.0f, 440.0f, 28.0f);
+        assert(!sv_col.hw_pill_visible && !sv_col.split_music_bubble);
+        assert(sv_col.eye_fade == 0.0f);
+
+        // (2) Early expand from Idle MUST keep content_fade == 0 until pill opens cleanly in height too
+        anim_s.mode = piko::IslandMode::Expanded;
+        anim_s.was_compact_transition = true;
+        anim_s.width_spring.snap(520.0f);
+        anim_s.height_spring.snap(95.0f);
+        auto sv_exp = piko::compute_shell_visuals(anim_s, 840.0f, 440.0f, 28.0f);
+        assert(sv_exp.content_fade == 0.0f);
+    }
+
+    ctrl.shutdown();
+    fs::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1615,6 +2593,10 @@ int main() {
     test_persistence_and_migration();
     test_controller_features_and_hitboxes();
     test_ipc_single_instance();
-    std::cout << "All Piko Island v5 core tests passed!\n";
+    test_qr_and_file_share();
+    test_gmail_auto_alert_popup();
+    test_mega_update_features();
+    test_v6_themes_minimal_clock_and_hwinfo();
+    std::cout << "All Piko Island v6 core tests passed!\n";
     return 0;
 }

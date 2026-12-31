@@ -5119,10 +5119,7 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                         need_text = true; need_text_val = false;
                     }
                     if (state_.tray.has_file && !state_.tray.qr_active && !state_.tray.qr_uploading) {
-                        if (state_.tray.qr_internet_mode) {
-                            do_upload_tray_internet = true;
-                            tray_file_path = state_.tray.file_path;
-                        } else {
+                        if (!state_.tray.qr_internet_mode) {
                             start_tray_qr_server_locked();
                         }
                     }
@@ -5144,11 +5141,10 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                     state_.tray.qr_error.clear();
                     if (state_.tray.has_file) {
                         if (want_internet) {
+                            stop_tray_qr_server_locked();
                             if (!state_.is_online) {
-                                stop_tray_qr_server_locked();
                                 state_.tray.qr_error = is_tr ? "Farklı ağ QR için çevrimiçi olun." : "Go online for different-network QR.";
                             } else if (!state_.tray.qr_internet_url.empty()) {
-                                stop_tray_qr_server_locked();
                                 QrMatrix qr = encode_qr_text(state_.tray.qr_internet_url);
                                 state_.tray.qr_url = state_.tray.qr_internet_url;
                                 state_.tray.qr_active = true;
@@ -5156,10 +5152,8 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                                     state_.tray.qr_size = qr.size;
                                     state_.tray.qr_modules = std::move(qr.modules);
                                 }
-                            } else {
-                                do_upload_tray_internet = true;
-                                tray_file_path = state_.tray.file_path;
                             }
+                            // Require explicit user click on Upload QR before sending any file to a public 3rd-party host.
                         } else {
                             state_.tray.qr_uploading = false;
                             start_tray_qr_server_locked();
@@ -5172,7 +5166,9 @@ void AppController::handle_hit_action(const HitRegion& hit) {
             case HitAction::TrayToggleQr:
                 if (state_.tray.has_file) {
                     if (state_.tray.qr_internet_mode) {
-                        if (!state_.tray.qr_uploading) {
+                        if (!state_.is_online) {
+                            state_.tray.qr_error = is_tr ? "Farklı ağ QR için çevrimiçi olun." : "Go online for different-network QR.";
+                        } else if (!state_.tray.qr_uploading) {
                             state_.tray.qr_internet_url.clear();
                             do_upload_tray_internet = true;
                             tray_file_path = state_.tray.file_path;
@@ -5769,21 +5765,14 @@ void AppController::handle_hit_action(const HitRegion& hit) {
         auto alive = alive_;
         platform_->pick_file_async([this, alive](bool ok, std::string path) {
             if (!alive->load() || !ok || path.empty()) return;
-            bool start_inet = false;
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 load_tray_file_locked(path);
-                if (state_.tray.mode == TrayShareMode::QrPhone) {
-                    if (state_.tray.qr_internet_mode) {
-                        start_inet = true;
-                    } else {
-                        start_tray_qr_server_locked();
-                    }
+                if (state_.tray.mode == TrayShareMode::QrPhone && !state_.tray.qr_internet_mode) {
+                    start_tray_qr_server_locked();
                 }
             }
-            if (start_inet) {
-                start_tray_internet_upload(path);
-            } else if (platform_) {
+            if (platform_) {
                 platform_->wake_ui();
             }
         });

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <sstream>
 
@@ -18,9 +19,12 @@
 using sock_t = SOCKET;
 static constexpr sock_t kInvalidSock = INVALID_SOCKET;
 inline void close_sock(sock_t s) { closesocket(s); }
+inline void shutdown_sock(sock_t s) { ::shutdown(s, SD_BOTH); }
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -28,11 +32,16 @@ inline void close_sock(sock_t s) { closesocket(s); }
 using sock_t = int;
 static constexpr sock_t kInvalidSock = -1;
 inline void close_sock(sock_t s) { ::close(s); }
+inline void shutdown_sock(sock_t s) { ::shutdown(s, SHUT_RDWR); }
 #endif
 
 namespace piko {
 
 namespace {
+
+constexpr size_t kMaxIpcConcurrentClients = 8;
+constexpr int kIpcRequestDeadlineMs = 2000;
+constexpr size_t kMaxIpcRequestBytes = 16 * 1024;
 
 void ensure_net_init() {
 #ifdef _WIN32
@@ -64,6 +73,49 @@ std::string trim_ws(const std::string& s) {
     size_t b = s.size();
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
     return s.substr(a, b - a);
+}
+
+bool constant_time_eq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+bool wait_readable_until(
+    sock_t s,
+    std::chrono::steady_clock::time_point deadline,
+    const std::atomic<bool>& running) {
+    while (running.load()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        if (rem_ms <= 0) return false;
+        long long slice_ms = std::min<long long>(rem_ms, 100LL);
+
+#ifdef _WIN32
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv {};
+        tv.tv_sec = static_cast<long>(slice_ms / 1000);
+        tv.tv_usec = static_cast<long>((slice_ms % 1000) * 1000);
+        int r = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (r > 0 && FD_ISSET(s, &rfds)) return true;
+        if (r < 0) return false;
+#else
+        struct pollfd pfd {};
+        pfd.fd = s;
+        pfd.events = POLLIN;
+        int r = ::poll(&pfd, 1, static_cast<int>(slice_ms));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return false;
+        if (r > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) return true;
+#endif
+    }
+    return false;
 }
 
 bool send_all(sock_t s, const char* data, size_t len) {
@@ -98,15 +150,17 @@ struct HttpRequest {
     std::string body;
 };
 
-bool read_http_request(sock_t s, HttpRequest& req) {
-    constexpr size_t kMaxBytes = 64 * 1024;
+bool read_http_request(sock_t s, HttpRequest& req, const std::atomic<bool>& running) {
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kIpcRequestDeadlineMs);
     std::string buf;
     char tmp[2048];
     size_t header_end = std::string::npos;
 
-    while (buf.size() < kMaxBytes) {
+    while (buf.size() < kMaxIpcRequestBytes) {
+        if (!running.load()) return false;
+        if (!wait_readable_until(s, deadline, running)) return false;
         int n = ::recv(s, tmp, sizeof(tmp), 0);
-        if (n <= 0) break;
+        if (n <= 0) return false;
         buf.append(tmp, static_cast<size_t>(n));
         header_end = buf.find("\r\n\r\n");
         if (header_end != std::string::npos) break;
@@ -138,11 +192,13 @@ bool read_http_request(sock_t s, HttpRequest& req) {
             req.token = val;
         }
     }
-    if (content_len > kMaxBytes) return false;
+    if (content_len > kMaxIpcRequestBytes) return false;
 
     size_t body_start = header_end + 4;
     req.body = buf.substr(body_start);
     while (req.body.size() < content_len) {
+        if (!running.load()) return false;
+        if (!wait_readable_until(s, deadline, running)) return false;
         int n = ::recv(s, tmp, sizeof(tmp), 0);
         if (n <= 0) break;
         req.body.append(tmp, static_cast<size_t>(n));
@@ -156,10 +212,13 @@ void write_http_response(sock_t s, int status, const std::string& json_body) {
     if (status == 400) reason = "Bad Request";
     else if (status == 401) reason = "Unauthorized";
     else if (status == 404) reason = "Not Found";
+    else if (status == 408) reason = "Request Timeout";
 
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "Cache-Control: no-store\r\n"
         << "Content-Length: " << json_body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << json_body;
@@ -272,7 +331,7 @@ bool IpcServer::start(
     }
     if (ls == kInvalidSock) return false;
 
-    listen_sock_ = static_cast<intptr_t>(ls);
+    listen_sock_.store(static_cast<intptr_t>(ls));
     port_ = bound_port;
     out_port = bound_port;
     running_.store(true);
@@ -282,25 +341,28 @@ bool IpcServer::start(
 
 void IpcServer::stop() {
     bool was_running = running_.exchange(false);
-    if (listen_sock_ != -1) {
-        sock_t s = static_cast<sock_t>(listen_sock_);
-        listen_sock_ = -1;
-#ifdef _WIN32
-        ::shutdown(s, SD_BOTH);
-#else
-        ::shutdown(s, SHUT_RDWR);
-#endif
+    intptr_t prev_ls = listen_sock_.exchange(-1);
+    if (prev_ls != -1) {
+        sock_t s = static_cast<sock_t>(prev_ls);
+        shutdown_sock(s);
         close_sock(s);
     }
     if (was_running && accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    // Interrupt all active client sockets and wait for every worker thread to exit cleanly (prevents UAF).
+    std::unique_lock<std::mutex> lock(clients_mu_);
+    for (intptr_t cs : active_client_socks_) {
+        shutdown_sock(static_cast<sock_t>(cs));
+    }
+    clients_cv_.wait(lock, [this]() { return active_workers_ == 0; });
 }
 
 void IpcServer::accept_loop() {
     while (running_.load()) {
-        sock_t ls = static_cast<sock_t>(listen_sock_);
-        if (ls == kInvalidSock) break;
+        intptr_t raw_ls = listen_sock_.load();
+        if (raw_ls == -1) break;
+        sock_t ls = static_cast<sock_t>(raw_ls);
         sockaddr_in peer {};
 #ifdef _WIN32
         int peer_len = sizeof(peer);
@@ -313,50 +375,77 @@ void IpcServer::accept_loop() {
             continue;
         }
         intptr_t cs = static_cast<intptr_t>(client);
-        std::thread([this, cs]() {
-            handle_client(cs);
-        }).detach();
+        {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            if (!running_.load() || active_workers_ >= kMaxIpcConcurrentClients) {
+                close_sock(client);
+                continue;
+            }
+            active_client_socks_.insert(cs);
+            ++active_workers_;
+        }
+        try {
+            std::thread([this, cs]() {
+                handle_client(cs);
+            }).detach();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            active_client_socks_.erase(cs);
+            if (active_workers_ > 0) --active_workers_;
+            close_sock(client);
+            clients_cv_.notify_all();
+        }
     }
 }
 
 void IpcServer::handle_client(intptr_t client_sock) {
     sock_t s = static_cast<sock_t>(client_sock);
-    set_sock_timeout(s, 5);
+    struct WorkerGuard {
+        IpcServer* self;
+        intptr_t cs;
+        sock_t sock;
+        ~WorkerGuard() {
+            close_sock(sock);
+            std::lock_guard<std::mutex> lock(self->clients_mu_);
+            self->active_client_socks_.erase(cs);
+            if (self->active_workers_ > 0) --self->active_workers_;
+            self->clients_cv_.notify_all();
+        }
+    } guard{this, client_sock, s};
+
+    set_sock_timeout(s, 2);
 
     HttpRequest req;
-    if (!read_http_request(s, req)) {
-        write_http_response(s, 400, R"({"error":"bad_request"})");
-        close_sock(s);
+    if (!read_http_request(s, req, running_)) {
+        if (running_.load()) {
+            write_http_response(s, 400, R"({"error":"bad_request"})");
+        }
+        return;
+    }
+
+    if (token_.empty() || !constant_time_eq(req.token, token_)) {
+        write_http_response(s, 401, R"({"error":"unauthorized"})");
         return;
     }
 
     if (req.method == "GET" && req.path == "/health") {
         write_http_response(s, 200, R"({"ok":true,"app":"piko-island"})");
-        close_sock(s);
-        return;
-    }
-
-    if (req.token != token_) {
-        write_http_response(s, 401, R"({"error":"unauthorized"})");
-        close_sock(s);
         return;
     }
 
     if (req.method == "POST" && req.path == "/toggle") {
         if (on_toggle_) on_toggle_();
         write_http_response(s, 200, R"({"ok":true})");
-        close_sock(s);
         return;
     }
 
     write_http_response(s, 404, R"({"error":"not_found"})");
-    close_sock(s);
 }
 
-bool ipc_check_health(int port) {
+bool ipc_check_health(int port, const std::string& token) {
     int status = 0;
     std::string body;
-    return http_local_request(port, "GET", "/health", "", "", 1, status, body) && status == 200;
+    return http_local_request(port, "GET", "/health", token, "", 1, status, body) && status == 200;
 }
 
 bool ipc_post_action(int port, const std::string& token, const std::string& path) {

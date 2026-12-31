@@ -12,7 +12,7 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             std::cout
-                << "Piko Island 5.0 - Cross-platform Dynamic Island desktop companion\n"
+                << "Piko Island 5.1 - Cross-platform Dynamic Island desktop companion\n"
                 << "Usage:\n"
                 << "  piko-island                 Launch Piko Island (or toggle running instance)\n"
                 << "  piko-island --toggle        Toggle island expand/collapse\n"
@@ -20,7 +20,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--version" || arg == "-v") {
-            std::cout << "piko-island 5.0\n";
+            std::cout << "piko-island 5.1\n";
             return 0;
         }
         if (arg == "--toggle") {
@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
 
     // Single-instance check: if already running, toggle expand/collapse and exit cleanly.
     piko::RuntimeInfo existing;
-    if (piko::load_runtime_info(cfg_dir, existing) && piko::ipc_check_health(existing.port)) {
+    if (piko::load_runtime_info(cfg_dir, existing) && piko::ipc_check_health(existing.port, existing.token)) {
         piko::ipc_post_action(existing.port, existing.token, "/toggle");
         return 0;
     }

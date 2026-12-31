@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -22,22 +23,34 @@
 using fs_sock_t = SOCKET;
 static constexpr fs_sock_t kInvalidFsSock = INVALID_SOCKET;
 inline void close_fs_sock(fs_sock_t s) { closesocket(s); }
+inline void shutdown_fs_sock(fs_sock_t s) { ::shutdown(s, SD_BOTH); }
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <ifaddrs.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 using fs_sock_t = int;
 static constexpr fs_sock_t kInvalidFsSock = -1;
 inline void close_fs_sock(fs_sock_t s) { ::close(s); }
+inline void shutdown_fs_sock(fs_sock_t s) { ::shutdown(s, SHUT_RDWR); }
 #endif
 
 namespace piko {
 
 namespace {
+
+constexpr size_t kMaxShareConcurrentClients = 16;
+constexpr size_t kMaxShareClientsPerIp = 4;
+constexpr int kShareHeaderDeadlineMs = 3000;
+constexpr size_t kMaxShareHeaderBytes = 8192;
+constexpr int kShareTtlMinutes = 30;
 
 void ensure_share_net_init() {
 #ifdef _WIN32
@@ -54,6 +67,49 @@ void ensure_share_net_init() {
         }
     } ignore;
 #endif
+}
+
+bool constant_time_eq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+bool wait_fs_readable_until(
+    fs_sock_t s,
+    std::chrono::steady_clock::time_point deadline,
+    const std::atomic<bool>& running) {
+    while (running.load()) {
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) return false;
+        auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        if (rem_ms <= 0) return false;
+        long long slice_ms = std::min<long long>(rem_ms, 100LL);
+
+#ifdef _WIN32
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(s, &rfds);
+        struct timeval tv {};
+        tv.tv_sec = static_cast<long>(slice_ms / 1000);
+        tv.tv_usec = static_cast<long>((slice_ms % 1000) * 1000);
+        int r = ::select(0, &rfds, nullptr, nullptr, &tv);
+        if (r > 0 && FD_ISSET(s, &rfds)) return true;
+        if (r < 0) return false;
+#else
+        struct pollfd pfd {};
+        pfd.fd = s;
+        pfd.events = POLLIN;
+        int r = ::poll(&pfd, 1, static_cast<int>(slice_ms));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return false;
+        if (r > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) return true;
+#endif
+    }
+    return false;
 }
 
 bool send_all_bytes(fs_sock_t s, const char* data, size_t len) {
@@ -109,19 +165,6 @@ std::string ascii_safe_filename(const std::string& s) {
         }
     }
     if (out.empty()) out = "file";
-    return out;
-}
-
-std::string html_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        if (c == '&') out += "&amp;";
-        else if (c == '<') out += "&lt;";
-        else if (c == '>') out += "&gt;";
-        else if (c == '"') out += "&quot;";
-        else out.push_back(c);
-    }
     return out;
 }
 
@@ -246,7 +289,7 @@ bool FileShareServer::start(
         out_error = "Selected path is not a readable file.";
         return false;
     }
-    uint64_t fsz = std::filesystem::file_size(fp, ec);
+    (void)std::filesystem::file_size(fp, ec);
     if (ec) {
         out_error = "Cannot read file size.";
         return false;
@@ -286,7 +329,8 @@ bool FileShareServer::start(
 
     int bound_port = static_cast<int>(ntohs(bound.sin_port));
     std::string lan = detect_lan_ipv4();
-    std::string tok = generate_random_hex_token(6);
+    // 128-bit CSPRNG secret token (never exposed on root '/')
+    std::string tok = generate_random_hex_token(16);
 #ifdef _WIN32
     std::string fname = fp.filename().u8string();
 #else
@@ -294,20 +338,21 @@ bool FileShareServer::start(
 #endif
     if (fname.empty()) fname = "file";
 
-    std::string share_url = "http://" + lan + ":" + std::to_string(bound_port) +
-                            "/d/" + tok + "/" + pct_encode_filename(fname);
+    std::string exact_path = "/d/" + tok + "/" + pct_encode_filename(fname);
+    std::string share_url = "http://" + lan + ":" + std::to_string(bound_port) + exact_path;
 
     {
         std::lock_guard<std::mutex> lock(mu_);
         file_path_ = file_path;
         file_name_ = fname;
         token_ = tok;
+        expected_path_ = exact_path;
         lan_ip_ = lan;
         url_ = share_url;
-        file_size_ = fsz;
+        expires_at_ = std::chrono::steady_clock::now() + std::chrono::minutes(kShareTtlMinutes);
         on_download_ = std::move(on_download);
         port_ = bound_port;
-        listen_sock_ = static_cast<intptr_t>(ls);
+        listen_sock_.store(static_cast<intptr_t>(ls));
         download_count_.store(0);
     }
 
@@ -319,28 +364,35 @@ bool FileShareServer::start(
 
 void FileShareServer::stop() {
     bool was_running = running_.exchange(false);
-    if (listen_sock_ != -1) {
-        fs_sock_t s = static_cast<fs_sock_t>(listen_sock_);
-        listen_sock_ = -1;
-#ifdef _WIN32
-        ::shutdown(s, SD_BOTH);
-#else
-        ::shutdown(s, SHUT_RDWR);
-#endif
+    intptr_t prev_ls = listen_sock_.exchange(-1);
+    if (prev_ls != -1) {
+        fs_sock_t s = static_cast<fs_sock_t>(prev_ls);
+        shutdown_fs_sock(s);
         close_fs_sock(s);
     }
     if (was_running && accept_thread_.joinable()) {
         accept_thread_.join();
     }
+    // Interrupt all in-flight client sockets and wait for every worker thread to finish (prevents UAF).
+    {
+        std::unique_lock<std::mutex> lock(clients_mu_);
+        for (intptr_t cs : active_client_socks_) {
+            shutdown_fs_sock(static_cast<fs_sock_t>(cs));
+        }
+        clients_cv_.wait(lock, [this]() { return active_workers_ == 0; });
+    }
     std::lock_guard<std::mutex> lock(mu_);
     url_.clear();
+    token_.clear();
+    expected_path_.clear();
     port_ = 0;
 }
 
 void FileShareServer::accept_loop() {
     while (running_.load()) {
-        fs_sock_t ls = static_cast<fs_sock_t>(listen_sock_);
-        if (ls == kInvalidFsSock) break;
+        intptr_t raw_ls = listen_sock_.load();
+        if (raw_ls == -1) break;
+        fs_sock_t ls = static_cast<fs_sock_t>(raw_ls);
         sockaddr_in peer {};
 #ifdef _WIN32
         int peer_len = sizeof(peer);
@@ -352,31 +404,76 @@ void FileShareServer::accept_loop() {
             if (!running_.load()) break;
             continue;
         }
+        uint32_t peer_ip = ntohl(peer.sin_addr.s_addr);
         intptr_t cs = static_cast<intptr_t>(client);
-        std::thread([this, cs]() {
-            handle_client(cs);
-        }).detach();
+        {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            if (!running_.load() ||
+                active_workers_ >= kMaxShareConcurrentClients ||
+                per_ip_counts_[peer_ip] >= kMaxShareClientsPerIp) {
+                close_fs_sock(client);
+                continue;
+            }
+            active_client_socks_.insert(cs);
+            ++per_ip_counts_[peer_ip];
+            ++active_workers_;
+        }
+        try {
+            std::thread([this, cs, peer_ip]() {
+                handle_client(cs, peer_ip);
+            }).detach();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(clients_mu_);
+            active_client_socks_.erase(cs);
+            auto it = per_ip_counts_.find(peer_ip);
+            if (it != per_ip_counts_.end()) {
+                if (it->second <= 1) per_ip_counts_.erase(it);
+                else --it->second;
+            }
+            if (active_workers_ > 0) --active_workers_;
+            close_fs_sock(client);
+            clients_cv_.notify_all();
+        }
     }
 }
 
-void FileShareServer::handle_client(intptr_t client_sock) {
+void FileShareServer::handle_client(intptr_t client_sock, uint32_t peer_ip) {
     fs_sock_t s = static_cast<fs_sock_t>(client_sock);
-    set_fs_timeout(s, 10, 60);
+    struct WorkerGuard {
+        FileShareServer* self;
+        intptr_t cs;
+        uint32_t ip;
+        fs_sock_t sock;
+        ~WorkerGuard() {
+            close_fs_sock(sock);
+            std::lock_guard<std::mutex> lock(self->clients_mu_);
+            self->active_client_socks_.erase(cs);
+            auto it = self->per_ip_counts_.find(ip);
+            if (it != self->per_ip_counts_.end()) {
+                if (it->second <= 1) self->per_ip_counts_.erase(it);
+                else --it->second;
+            }
+            if (self->active_workers_ > 0) --self->active_workers_;
+            self->clients_cv_.notify_all();
+        }
+    } guard{this, client_sock, peer_ip, s};
 
+    set_fs_timeout(s, 3, 30);
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kShareHeaderDeadlineMs);
     std::string req_buf;
     char tmp[2048];
     size_t hdr_end = std::string::npos;
-    while (req_buf.size() < 32768) {
+    while (req_buf.size() < kMaxShareHeaderBytes) {
+        if (!running_.load()) return;
+        if (!wait_fs_readable_until(s, deadline, running_)) return;
         int n = ::recv(s, tmp, sizeof(tmp), 0);
-        if (n <= 0) break;
+        if (n <= 0) return;
         req_buf.append(tmp, static_cast<size_t>(n));
         hdr_end = req_buf.find("\r\n\r\n");
         if (hdr_end != std::string::npos) break;
     }
-    if (hdr_end == std::string::npos) {
-        close_fs_sock(s);
-        return;
-    }
+    if (hdr_end == std::string::npos) return;
 
     std::string first_line;
     {
@@ -391,79 +488,78 @@ void FileShareServer::handle_client(intptr_t client_sock) {
     size_t q = req_path.find('?');
     if (q != std::string::npos) req_path.resize(q);
 
-    std::string file_path, file_name, tok;
-    uint64_t fsz = 0;
+    std::string file_path, file_name, expected_path;
+    std::chrono::steady_clock::time_point expires_at{};
     std::function<void()> dl_cb;
     {
         std::lock_guard<std::mutex> lock(mu_);
         file_path = file_path_;
         file_name = file_name_;
-        tok = token_;
-        fsz = file_size_;
+        expected_path = expected_path_;
+        expires_at = expires_at_;
         dl_cb = on_download_;
     }
 
     auto send_err = [&](int code, const char* msg) {
         std::ostringstream oss;
         std::string b = msg;
-        oss << "HTTP/1.1 " << code << " Error\r\nContent-Type: text/plain\r\nContent-Length: "
-            << b.size() << "\r\nConnection: close\r\n\r\n" << b;
+        oss << "HTTP/1.1 " << code << " Error\r\n"
+            << "Content-Type: text/plain\r\n"
+            << "X-Content-Type-Options: nosniff\r\n"
+            << "Referrer-Policy: no-referrer\r\n"
+            << "Cache-Control: no-store\r\n"
+            << "Content-Length: " << b.size() << "\r\n"
+            << "Connection: close\r\n\r\n"
+            << b;
         std::string r = oss.str();
         send_all_bytes(s, r.data(), r.size());
     };
 
     if (method != "GET" && method != "HEAD") {
         send_err(405, "Method Not Allowed");
-        close_fs_sock(s);
         return;
     }
 
-    std::string prefix = "/d/" + tok;
-    if (req_path == "/" || req_path == "/index.html") {
-        std::string dl_href = prefix + "/" + pct_encode_filename(file_name);
-        std::string html =
-            "<!doctype html><html><head><meta charset=\"utf-8\">"
-            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-            "<title>Piko Island Share</title>"
-            "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0e1118;color:#f5f7fb;"
-            "display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;}"
-            ".card{background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.2);border-radius:20px;"
-            "padding:28px;max-width:360px;width:100%;text-align:center;}"
-            "h2{margin:0 0 8px;font-size:18px;word-break:break-word;}"
-            "p{margin:0 0 22px;color:#9aa3b5;font-size:14px;}"
-            "a.btn{display:inline-block;background:#ffffff;color:#0e1118;text-decoration:none;font-weight:600;"
-            "padding:14px 26px;border-radius:999px;font-size:15px;}</style></head><body><div class=\"card\">"
-            "<h2>" + html_escape(file_name) + "</h2><p>Piko Island Wi-Fi File Share</p>"
-            "<a class=\"btn\" href=\"" + dl_href + "\">Download File</a></div></body></html>";
-        std::ostringstream hdr;
-        hdr << "HTTP/1.1 200 OK\r\n"
-            << "Content-Type: text/html; charset=utf-8\r\n"
-            << "Content-Length: " << html.size() << "\r\n"
-            << "Cache-Control: no-store\r\n"
-            << "Connection: close\r\n\r\n";
-        std::string h = hdr.str();
-        send_all_bytes(s, h.data(), h.size());
-        if (method == "GET") send_all_bytes(s, html.data(), html.size());
-        close_fs_sock(s);
-        return;
-    }
-
-    if (req_path != prefix && req_path.rfind(prefix + "/", 0) != 0) {
+    // Strict constant-time exact path + 128-bit token validation; never leak token on '/'.
+    if (expected_path.empty() || !constant_time_eq(req_path, expected_path)) {
         send_err(404, "Not Found");
-        close_fs_sock(s);
         return;
     }
 
-#ifdef _WIN32
-    std::ifstream ifs(std::filesystem::u8path(file_path), std::ios::binary);
+    if (std::chrono::steady_clock::now() > expires_at) {
+        send_err(410, "Share Link Expired");
+        return;
+    }
+
+    // Measure exact file size from the opened descriptor/stream and cap transmission to that exact Content-Length (eliminates TOCTOU).
+#ifndef _WIN32
+    int fd = ::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        send_err(404, "File Unavailable");
+        return;
+    }
+    struct stat st {};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        ::close(fd);
+        send_err(404, "File Unavailable");
+        return;
+    }
+    uint64_t fsz = static_cast<uint64_t>(st.st_size);
 #else
-    std::ifstream ifs(file_path, std::ios::binary);
-#endif
+    std::ifstream ifs(std::filesystem::u8path(file_path), std::ios::binary);
     if (!ifs.is_open()) {
         send_err(404, "File Unavailable");
-        close_fs_sock(s);
         return;
     }
+    ifs.seekg(0, std::ios::end);
+    std::streamoff end_pos = ifs.tellg();
+    if (end_pos < 0) {
+        send_err(404, "File Unavailable");
+        return;
+    }
+    uint64_t fsz = static_cast<uint64_t>(end_pos);
+    ifs.seekg(0, std::ios::beg);
+#endif
 
     std::string ascii_name = ascii_safe_filename(file_name);
     std::string utf8_name = pct_encode_filename(file_name);
@@ -472,34 +568,57 @@ void FileShareServer::handle_client(intptr_t client_sock) {
         << "Content-Type: application/octet-stream\r\n"
         << "Content-Disposition: attachment; filename=\"" << ascii_name
         << "\"; filename*=UTF-8''" << utf8_name << "\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "Referrer-Policy: no-referrer\r\n"
         << "Content-Length: " << fsz << "\r\n"
         << "Cache-Control: no-store\r\n"
         << "Connection: close\r\n\r\n";
     std::string h = hdr.str();
     if (!send_all_bytes(s, h.data(), h.size())) {
-        close_fs_sock(s);
+#ifndef _WIN32
+        ::close(fd);
+#endif
         return;
     }
 
     if (method == "GET") {
         std::vector<char> chunk(65536);
+        uint64_t remaining = fsz;
         bool ok = true;
-        while (ifs && running_.load()) {
-            ifs.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-            std::streamsize got = ifs.gcount();
-            if (got <= 0) break;
-            if (!send_all_bytes(s, chunk.data(), static_cast<size_t>(got))) {
+        while (remaining > 0 && running_.load()) {
+            size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), remaining));
+#ifndef _WIN32
+            ssize_t got = ::read(fd, chunk.data(), want);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) {
                 ok = false;
                 break;
             }
+            size_t nbytes = static_cast<size_t>(got);
+#else
+            ifs.read(chunk.data(), static_cast<std::streamsize>(want));
+            std::streamsize got = ifs.gcount();
+            if (got <= 0) {
+                ok = false;
+                break;
+            }
+            size_t nbytes = static_cast<size_t>(got);
+#endif
+            if (!send_all_bytes(s, chunk.data(), nbytes)) {
+                ok = false;
+                break;
+            }
+            remaining -= nbytes;
         }
-        if (ok) {
+        if (ok && remaining == 0) {
             download_count_.fetch_add(1);
             if (dl_cb) dl_cb();
         }
     }
 
-    close_fs_sock(s);
+#ifndef _WIN32
+    ::close(fd);
+#endif
 }
 
 } // namespace piko

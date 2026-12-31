@@ -2,7 +2,7 @@
   <img src="assets/cover.png" alt="Piko Island — Dynamic Island for macOS & Windows" width="100%">
 </p>
 
-# Piko Island (v5.0)
+# Piko Island (v5.1)
 
 [English](#english) · [Türkçe](#türkçe)
 
@@ -24,14 +24,15 @@ A lightweight, native **C++17** Dynamic Island desktop assistant for **macOS 12.
 - **Hardware Mini-Island:** Zero-install native system telemetry showing live **CPU %**, **GPU %**, and **GPU °C** (Windows) / **CPU %** (macOS) as a sleek side island.
 - **Piko AI:** Fast streaming **Gemini (`gemini-3.5-flash-lite`)**, OpenAI, and Anthropic chat with up to 8 local chat tabs and optional single-window screenshot Q&A.
 - **Minimal Clock & Productivity:** Focus timer, stopwatch, quick app launcher (`8 / 12 / 16` slots), clipboard history, calendar, 5-day weather forecast, and **13 languages**.
+- **Hardened Security (v5.1):** Encrypted credential storage (Windows DPAPI, macOS Keychain, authenticated local sealing), atomic `0600` file writes, 128-bit expiring LAN QR tokens with zero root disclosure, authenticated IPC, Slowloris/connection-cap DoS protection, and explicit confirmation before public third-party QR uploads.
 - **Direct Dock Reordering & Custom Shortcuts:** Drag and drop bottom-dock icons directly to reorder them, and customize any global hotkey interactively from Settings.
 
 ### Download & Install
 
 Prebuilt packages are available on [GitHub Releases](https://github.com/PNGus2450/Piko-Island/releases):
 
-- **macOS (`12.0+`, Universal):** Open `PikoIsland-5.0-macOS.dmg` and drag **PikoIsland.app** to **Applications**. *(First launch on macOS 15+: System Settings → Privacy & Security → Open Anyway.)*
-- **Windows (`10/11` x64):** Run `PikoIsland-Setup-5.0-Windows.exe` or portable `piko-island.exe`. *(SmartScreen: More info → Run anyway.)*
+- **macOS (`12.0+`, Universal):** Open `PikoIsland-5.1-macOS.dmg` and drag **PikoIsland.app** to **Applications**. *(First launch on macOS 15+: System Settings → Privacy & Security → Open Anyway.)*
+- **Windows (`10/11` x64):** Run `PikoIsland-Setup-5.1-Windows.exe` or portable `piko-island.exe`. *(SmartScreen: More info → Run anyway.)*
 
 ### Quick Setup
 
@@ -81,14 +82,15 @@ MIT License — see [LICENSE](LICENSE).
 - **Donanım Mini Adası:** Ek yazılım kurmadan yerel sensörlerden canlı **CPU %**, **GPU %** ve **GPU °C** (Windows) / **CPU %** (macOS) değerlerini yan mini adada gösterir.
 - **Piko AI:** Hızlı akışlı **Gemini (`gemini-3.5-flash-lite`)**, OpenAI ve Anthropic sohbeti, 8 sekmeye kadar yerel sohbet geçmişi ve isteğe bağlı pencere ekran görüntüsüyle soru sorma.
 - **Minimal Saat & Üretkenlik:** Sayaç, kronometre, hızlı uygulama başlatıcı (`8 / 12 / 16` yuva), pano geçmişi, takvim, 5 günlük hava durumu ve **13 dil desteği**.
+- **Güçlendirilmiş Güvenlik (v5.1):** Şifreli kimlik bilgisi saklama (Windows DPAPI, macOS Keychain, doğrulanmış yerel şifreleme), atomik `0600` dosya izinleri, 128-bit süreli LAN QR token koruması, token doğrulamalı IPC, Slowloris/bağlantı tavanı DoS koruması ve herkese açık 3. parti QR yüklemeleri öncesi açık kullanıcı onayı.
 - **Alt Çubuk Sıralama & Özel Kısayollar:** Alt çubuktaki sıralama düğmesiyle sekmeleri sürükle-bırak ile dilediğin gibi diz; tüm global kısayolları Ayarlar üzerinden üzerine tıklayarak özelleştir.
 
 ### İndirme ve Kurulum
 
 Hazır sürümler [GitHub Releases](https://github.com/PNGus2450/Piko-Island/releases) sayfasında yer alır:
 
-- **macOS (`12.0+`, Universal):** `PikoIsland-5.0-macOS.dmg` dosyasını aç ve **PikoIsland.app** uygulamasını **Uygulamalar**'a sürükle. *(macOS 15+ ilk açılışta: Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç.)*
-- **Windows (`10/11` x64):** `PikoIsland-Setup-5.0-Windows.exe` kurulumunu veya taşınabilir `piko-island.exe` dosyasını çalıştır. *(SmartScreen: Ek bilgi → Yine de çalıştır.)*
+- **macOS (`12.0+`, Universal):** `PikoIsland-5.1-macOS.dmg` dosyasını aç ve **PikoIsland.app** uygulamasını **Uygulamalar**'a sürükle. *(macOS 15+ ilk açılışta: Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç.)*
+- **Windows (`10/11` x64):** `PikoIsland-Setup-5.1-Windows.exe` kurulumunu veya taşınabilir `piko-island.exe` dosyasını çalıştır. *(SmartScreen: Ek bilgi → Yine de çalıştır.)*
 
 ### Hızlı Kurulum
 

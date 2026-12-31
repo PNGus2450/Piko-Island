@@ -4,8 +4,10 @@
 #include "json.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -22,18 +24,376 @@
 #include <dpapi.h>
 #else
 #include <cerrno>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#endif
 #endif
 
 namespace piko {
 
 namespace {
 
-std::string protect_secret(const std::string& plain) {
-    if (plain.empty()) return "";
+void fill_random_bytes(uint8_t* dst, size_t len) {
+    if (!dst || len == 0) return;
 #ifdef _WIN32
+    BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+#elif defined(__APPLE__)
+    arc4random_buf(dst, len);
+#else
+    std::ifstream urand("/dev/urandom", std::ios::binary);
+    if (urand.is_open()) {
+        urand.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(len));
+    }
+#endif
+}
+
+#ifndef _WIN32
+// Self-contained SHA-256 + HMAC-SHA256 + SHA-256-CTR authenticated encryption for non-Windows local secret sealing.
+struct Sha256 {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t buf[64] = {};
+    size_t buf_len = 0;
+    uint64_t total_bits = 0;
+
+    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void compress(const uint8_t block[64]) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
+                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+
+    void update(const uint8_t* data, size_t len) {
+        total_bits += static_cast<uint64_t>(len) * 8ULL;
+        size_t i = 0;
+        if (buf_len > 0) {
+            size_t take = std::min(64 - buf_len, len);
+            std::memcpy(buf + buf_len, data, take);
+            buf_len += take;
+            i += take;
+            if (buf_len == 64) {
+                compress(buf);
+                buf_len = 0;
+            }
+        }
+        while (i + 64 <= len) {
+            compress(data + i);
+            i += 64;
+        }
+        if (i < len) {
+            buf_len = len - i;
+            std::memcpy(buf, data + i, buf_len);
+        }
+    }
+
+    std::array<uint8_t, 32> finish() {
+        buf[buf_len++] = 0x80;
+        if (buf_len > 56) {
+            while (buf_len < 64) buf[buf_len++] = 0;
+            compress(buf);
+            buf_len = 0;
+        }
+        while (buf_len < 56) buf[buf_len++] = 0;
+        for (int i = 7; i >= 0; --i) {
+            buf[buf_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFFu);
+        }
+        compress(buf);
+        std::array<uint8_t, 32> out{};
+        for (int i = 0; i < 8; ++i) {
+            out[static_cast<size_t>(i * 4)] = static_cast<uint8_t>((state[i] >> 24) & 0xFFu);
+            out[static_cast<size_t>(i * 4 + 1)] = static_cast<uint8_t>((state[i] >> 16) & 0xFFu);
+            out[static_cast<size_t>(i * 4 + 2)] = static_cast<uint8_t>((state[i] >> 8) & 0xFFu);
+            out[static_cast<size_t>(i * 4 + 3)] = static_cast<uint8_t>(state[i] & 0xFFu);
+        }
+        return out;
+    }
+};
+
+std::array<uint8_t, 32> hmac_sha256(
+    const uint8_t* key, size_t key_len,
+    const uint8_t* msg, size_t msg_len) {
+    uint8_t kblock[64] = {};
+    if (key_len > 64) {
+        Sha256 hk;
+        hk.update(key, key_len);
+        auto d = hk.finish();
+        std::memcpy(kblock, d.data(), 32);
+    } else {
+        std::memcpy(kblock, key, key_len);
+    }
+    uint8_t ipad[64], opad[64];
+    for (int i = 0; i < 64; ++i) {
+        ipad[i] = kblock[i] ^ 0x36u;
+        opad[i] = kblock[i] ^ 0x5cu;
+    }
+    Sha256 inner;
+    inner.update(ipad, 64);
+    if (msg_len > 0) inner.update(msg, msg_len);
+    auto ih = inner.finish();
+
+    Sha256 outer;
+    outer.update(opad, 64);
+    outer.update(ih.data(), ih.size());
+    return outer.finish();
+}
+
+bool load_or_create_local_seal_key(const std::string& config_dir, std::array<uint8_t, 32>& out_key, bool allow_create) {
+    std::string kpath = path_join(config_dir, ".piko_secret.key");
+    std::string raw;
+    if (read_text_file(kpath, raw)) {
+        std::vector<uint8_t> decoded;
+        while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' ')) raw.pop_back();
+        if (base64_decode(raw, decoded) && decoded.size() == 32) {
+            std::memcpy(out_key.data(), decoded.data(), 32);
+            return true;
+        }
+    }
+    if (!allow_create) return false;
+    fill_random_bytes(out_key.data(), out_key.size());
+    std::string b64 = base64_encode(out_key.data(), out_key.size()) + "\n";
+    return write_text_file(kpath, b64, true);
+}
+
+std::string seal_local_secret(const std::string& config_dir, const std::string& plain) {
+    std::array<uint8_t, 32> master{};
+    if (!load_or_create_local_seal_key(config_dir, master, true)) return "";
+
+    uint8_t nonce[16] = {};
+    fill_random_bytes(nonce, sizeof(nonce));
+
+    uint8_t enc_in[19];
+    enc_in[0] = 'e'; enc_in[1] = 'n'; enc_in[2] = 'c';
+    std::memcpy(enc_in + 3, nonce, 16);
+    auto enc_key = hmac_sha256(master.data(), master.size(), enc_in, sizeof(enc_in));
+
+    uint8_t mac_in[19];
+    mac_in[0] = 'm'; mac_in[1] = 'a'; mac_in[2] = 'c';
+    std::memcpy(mac_in + 3, nonce, 16);
+    auto mac_key = hmac_sha256(master.data(), master.size(), mac_in, sizeof(mac_in));
+
+    std::vector<uint8_t> blob;
+    blob.reserve(16 + plain.size() + 32);
+    blob.insert(blob.end(), nonce, nonce + 16);
+
+    uint32_t ctr = 0;
+    size_t off = 0;
+    while (off < plain.size()) {
+        uint8_t ctr_b[4] = {
+            static_cast<uint8_t>((ctr >> 24) & 0xFFu),
+            static_cast<uint8_t>((ctr >> 16) & 0xFFu),
+            static_cast<uint8_t>((ctr >> 8) & 0xFFu),
+            static_cast<uint8_t>(ctr & 0xFFu)
+        };
+        Sha256 ks;
+        ks.update(enc_key.data(), enc_key.size());
+        ks.update(ctr_b, 4);
+        auto block = ks.finish();
+        size_t take = std::min<size_t>(32, plain.size() - off);
+        for (size_t i = 0; i < take; ++i) {
+            blob.push_back(static_cast<uint8_t>(plain[off + i]) ^ block[i]);
+        }
+        off += take;
+        ++ctr;
+    }
+
+    auto tag = hmac_sha256(mac_key.data(), mac_key.size(), blob.data(), blob.size());
+    blob.insert(blob.end(), tag.begin(), tag.end());
+    return "sealed:" + base64_encode(blob.data(), blob.size());
+}
+
+std::string unseal_local_secret(const std::string& config_dir, const std::string& payload_b64) {
+    std::vector<uint8_t> blob;
+    if (!base64_decode(payload_b64, blob) || blob.size() < 48) return "";
+
+    std::array<uint8_t, 32> master{};
+    if (!load_or_create_local_seal_key(config_dir, master, false)) return "";
+
+    const uint8_t* nonce = blob.data();
+    size_t ct_len = blob.size() - 48;
+    const uint8_t* ct = blob.data() + 16;
+    const uint8_t* tag = blob.data() + 16 + ct_len;
+
+    uint8_t mac_in[19];
+    mac_in[0] = 'm'; mac_in[1] = 'a'; mac_in[2] = 'c';
+    std::memcpy(mac_in + 3, nonce, 16);
+    auto mac_key = hmac_sha256(master.data(), master.size(), mac_in, sizeof(mac_in));
+    auto expected_tag = hmac_sha256(mac_key.data(), mac_key.size(), blob.data(), 16 + ct_len);
+
+    unsigned char diff = 0;
+    for (size_t i = 0; i < 32; ++i) diff |= (tag[i] ^ expected_tag[i]);
+    if (diff != 0) return "";
+
+    uint8_t enc_in[19];
+    enc_in[0] = 'e'; enc_in[1] = 'n'; enc_in[2] = 'c';
+    std::memcpy(enc_in + 3, nonce, 16);
+    auto enc_key = hmac_sha256(master.data(), master.size(), enc_in, sizeof(enc_in));
+
+    std::string plain;
+    plain.resize(ct_len);
+    uint32_t ctr = 0;
+    size_t off = 0;
+    while (off < ct_len) {
+        uint8_t ctr_b[4] = {
+            static_cast<uint8_t>((ctr >> 24) & 0xFFu),
+            static_cast<uint8_t>((ctr >> 16) & 0xFFu),
+            static_cast<uint8_t>((ctr >> 8) & 0xFFu),
+            static_cast<uint8_t>(ctr & 0xFFu)
+        };
+        Sha256 ks;
+        ks.update(enc_key.data(), enc_key.size());
+        ks.update(ctr_b, 4);
+        auto block = ks.finish();
+        size_t take = std::min<size_t>(32, ct_len - off);
+        for (size_t i = 0; i < take; ++i) {
+            plain[off + i] = static_cast<char>(ct[off + i] ^ block[i]);
+        }
+        off += take;
+        ++ctr;
+    }
+    return plain;
+}
+#endif
+
+#ifdef __APPLE__
+bool mac_keychain_delete(const std::string& account) {
+    CFStringRef svc = CFStringCreateWithCString(kCFAllocatorDefault, "com.pikoisland.app", kCFStringEncodingUTF8);
+    CFStringRef acct = CFStringCreateWithCString(kCFAllocatorDefault, account.c_str(), kCFStringEncodingUTF8);
+    if (!svc || !acct) {
+        if (svc) CFRelease(svc);
+        if (acct) CFRelease(acct);
+        return false;
+    }
+    CFMutableDictionaryRef q = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(q, kSecAttrService, svc);
+    CFDictionarySetValue(q, kSecAttrAccount, acct);
+    OSStatus st = SecItemDelete(q);
+    CFRelease(q);
+    CFRelease(acct);
+    CFRelease(svc);
+    return (st == errSecSuccess || st == errSecItemNotFound);
+}
+
+bool mac_keychain_store(const std::string& account, const std::string& secret) {
+    mac_keychain_delete(account);
+    CFStringRef svc = CFStringCreateWithCString(kCFAllocatorDefault, "com.pikoisland.app", kCFStringEncodingUTF8);
+    CFStringRef acct = CFStringCreateWithCString(kCFAllocatorDefault, account.c_str(), kCFStringEncodingUTF8);
+    CFDataRef data = CFDataCreate(
+        kCFAllocatorDefault,
+        reinterpret_cast<const UInt8*>(secret.data()),
+        static_cast<CFIndex>(secret.size()));
+    if (!svc || !acct || !data) {
+        if (svc) CFRelease(svc);
+        if (acct) CFRelease(acct);
+        if (data) CFRelease(data);
+        return false;
+    }
+    CFMutableDictionaryRef item = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(item, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(item, kSecAttrService, svc);
+    CFDictionarySetValue(item, kSecAttrAccount, acct);
+    CFDictionarySetValue(item, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+    CFDictionarySetValue(item, kSecValueData, data);
+    OSStatus st = SecItemAdd(item, nullptr);
+    CFRelease(item);
+    CFRelease(data);
+    CFRelease(acct);
+    CFRelease(svc);
+    return (st == errSecSuccess);
+}
+
+bool mac_keychain_load(const std::string& account, std::string& out_secret) {
+    out_secret.clear();
+    CFStringRef svc = CFStringCreateWithCString(kCFAllocatorDefault, "com.pikoisland.app", kCFStringEncodingUTF8);
+    CFStringRef acct = CFStringCreateWithCString(kCFAllocatorDefault, account.c_str(), kCFStringEncodingUTF8);
+    if (!svc || !acct) {
+        if (svc) CFRelease(svc);
+        if (acct) CFRelease(acct);
+        return false;
+    }
+    CFMutableDictionaryRef q = CFDictionaryCreateMutable(
+        kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(q, kSecClass, kSecClassGenericPassword);
+    CFDictionarySetValue(q, kSecAttrService, svc);
+    CFDictionarySetValue(q, kSecAttrAccount, acct);
+    CFDictionarySetValue(q, kSecReturnData, kCFBooleanTrue);
+    CFDictionarySetValue(q, kSecMatchLimit, kSecMatchLimitOne);
+
+    CFTypeRef result = nullptr;
+    OSStatus st = SecItemCopyMatching(q, &result);
+    CFRelease(q);
+    CFRelease(acct);
+    CFRelease(svc);
+    if (st == errSecSuccess && result && CFGetTypeID(result) == CFDataGetTypeID()) {
+        CFDataRef d = static_cast<CFDataRef>(result);
+        const UInt8* ptr = CFDataGetBytePtr(d);
+        CFIndex len = CFDataGetLength(d);
+        if (ptr && len > 0) {
+            out_secret.assign(reinterpret_cast<const char*>(ptr), static_cast<size_t>(len));
+        }
+        CFRelease(result);
+        return true;
+    }
+    if (result) CFRelease(result);
+    return false;
+}
+#endif
+
+std::string protect_secret(const std::string& config_dir, const std::string& slot, const std::string& plain) {
+    if (plain.empty()) {
+#ifdef __APPLE__
+        if (config_dir == default_config_dir()) {
+            mac_keychain_delete(slot);
+        }
+#endif
+        return "";
+    }
+#ifdef _WIN32
+    (void)config_dir;
+    (void)slot;
     DATA_BLOB in_blob {};
     in_blob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()));
     in_blob.cbData = static_cast<DWORD>(plain.size());
@@ -43,13 +403,25 @@ std::string protect_secret(const std::string& plain) {
         LocalFree(out_blob.pbData);
         return "dpapi:" + b64;
     }
-#endif
     return plain;
+#else
+#ifdef __APPLE__
+    if (config_dir == default_config_dir() && mac_keychain_store(slot, plain)) {
+        return "keychain:" + slot;
+    }
+#else
+    (void)slot;
+#endif
+    std::string sealed = seal_local_secret(config_dir, plain);
+    return sealed.empty() ? "" : sealed;
+#endif
 }
 
-std::string unprotect_secret(const std::string& stored) {
+std::string unprotect_secret(const std::string& config_dir, const std::string& slot, const std::string& stored) {
     if (stored.empty()) return "";
 #ifdef _WIN32
+    (void)config_dir;
+    (void)slot;
     static constexpr const char kPrefix[] = "dpapi:";
     if (stored.rfind(kPrefix, 0) == 0) {
         std::vector<uint8_t> raw;
@@ -67,7 +439,25 @@ std::string unprotect_secret(const std::string& stored) {
         }
         return "";
     }
+#else
+#ifdef __APPLE__
+    static constexpr const char kKcPrefix[] = "keychain:";
+    if (stored.rfind(kKcPrefix, 0) == 0) {
+        std::string acct = stored.substr(sizeof(kKcPrefix) - 1);
+        if (acct.empty()) acct = slot;
+        std::string plain;
+        if (mac_keychain_load(acct, plain)) return plain;
+        return "";
+    }
+#else
+    (void)slot;
 #endif
+    static constexpr const char kSealedPrefix[] = "sealed:";
+    if (stored.rfind(kSealedPrefix, 0) == 0) {
+        return unseal_local_secret(config_dir, stored.substr(sizeof(kSealedPrefix) - 1));
+    }
+#endif
+    // Legacy plaintext fallback for seamless migration on first load
     return stored;
 }
 
@@ -169,29 +559,66 @@ bool write_text_file(const std::string& path, const std::string& content, bool r
     if (sep != std::string::npos) {
         ensure_dir_exists(path.substr(0, sep));
     }
-    std::string tmp = path + ".tmp";
+#ifdef _WIN32
+    (void)restrict_perms;
+    std::string tmp = path + ".tmp." + generate_random_hex_token(4);
     {
         std::ofstream ofs(tmp, std::ios::out | std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) return false;
         ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        if (!ofs.good()) return false;
+        if (!ofs.good()) {
+            ofs.close();
+            std::remove(tmp.c_str());
+            return false;
+        }
     }
-#ifdef _WIN32
-    (void)restrict_perms;
     if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::remove(tmp.c_str());
         return false;
     }
+    return true;
 #else
-    if (restrict_perms) {
-        ::chmod(tmp.c_str(), 0600);
+    // Create temp file atomically with O_CREAT|O_EXCL|O_NOFOLLOW and 0600 from birth (zero world-readable window).
+    mode_t mode = restrict_perms ? static_cast<mode_t>(0600) : static_cast<mode_t>(0644);
+    std::string tmp;
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        tmp = path + ".tmp." + generate_random_hex_token(6);
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
     }
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        std::remove(tmp.c_str());
+    if (fd < 0) return false;
+
+    if (restrict_perms) {
+        ::fchmod(fd, static_cast<mode_t>(0600));
+    }
+
+    size_t written = 0;
+    bool write_ok = true;
+    while (written < content.size()) {
+        ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            write_ok = false;
+            break;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (write_ok) {
+        (void)::fsync(fd);
+    }
+    ::close(fd);
+    if (!write_ok) {
+        ::unlink(tmp.c_str());
         return false;
     }
-#endif
+    if (::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
     return true;
+#endif
 }
 
 bool remove_file_if_exists(const std::string& path) {
@@ -200,16 +627,7 @@ bool remove_file_if_exists(const std::string& path) {
 
 std::string generate_random_hex_token(size_t bytes) {
     std::vector<uint8_t> buf(bytes, 0);
-#ifdef _WIN32
-    BCryptGenRandom(nullptr, buf.data(), static_cast<ULONG>(buf.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-#elif defined(__APPLE__)
-    arc4random_buf(buf.data(), buf.size());
-#else
-    std::ifstream urand("/dev/urandom", std::ios::binary);
-    if (urand.is_open()) {
-        urand.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-    }
-#endif
+    fill_random_bytes(buf.data(), buf.size());
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(bytes * 2);
@@ -384,7 +802,7 @@ Settings load_settings(const std::string& config_dir) {
     else if (prov == "anthropic") s.ai_provider = AiProvider::Anthropic;
     else s.ai_provider = AiProvider::Gemini;
 
-    s.api_key = unprotect_secret(j.get("api_key").as_string_or(""));
+    s.api_key = unprotect_secret(config_dir, "api_key", j.get("api_key").as_string_or(""));
     s.ai_model = j.get("ai_model").as_string_or(default_model_name(s.ai_provider));
     if (s.ai_provider == AiProvider::OpenAI && s.api_key.empty() && s.ai_model == "gpt-4o-mini") {
         s.ai_provider = AiProvider::Gemini;
@@ -395,7 +813,7 @@ Settings load_settings(const std::string& config_dir) {
     }
 
     s.gmail_email = j.get("gmail_email").as_string_or("");
-    s.gmail_app_password = unprotect_secret(j.get("gmail_app_password").as_string_or(""));
+    s.gmail_app_password = unprotect_secret(config_dir, "gmail_app_password", j.get("gmail_app_password").as_string_or(""));
     s.weather_city = j.get("weather_city").as_string_or(cfg_ver < 5 ? "Istanbul" : s.weather_city);
     return s;
 }
@@ -452,10 +870,10 @@ bool save_settings(const std::string& config_dir, const Settings& s) {
     if (s.ai_provider == AiProvider::OpenAI) prov_str = "openai";
     else if (s.ai_provider == AiProvider::Anthropic) prov_str = "anthropic";
     j["ai_provider"] = prov_str;
-    j["api_key"] = protect_secret(s.api_key);
+    j["api_key"] = protect_secret(config_dir, "api_key", s.api_key);
     j["ai_model"] = s.ai_model.empty() ? default_model_name(s.ai_provider) : s.ai_model;
     j["gmail_email"] = s.gmail_email;
-    j["gmail_app_password"] = protect_secret(s.gmail_app_password);
+    j["gmail_app_password"] = protect_secret(config_dir, "gmail_app_password", s.gmail_app_password);
     j["weather_city"] = s.weather_city;
     return write_text_file(path_join(config_dir, "config.json"), j.dump(2) + "\n", true);
 }

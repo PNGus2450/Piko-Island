@@ -45,6 +45,8 @@ FRAMEWORKS=(
     -framework ApplicationServices
     -framework UniformTypeIdentifiers
     -framework UserNotifications
+    -framework Security
+    -framework CoreFoundation
 )
 
 CORE_SRCS=(
@@ -115,7 +117,7 @@ for src in "${CORE_SRCS[@]}"; do
 done
 
 clang++ -arch "$HOST_ARCH" "${COMMON_FLAGS[@]}" "${HOST_CORE_OBJS[@]}" \
-    "$ROOT_DIR/tests/test_core.cpp" -pthread -o "$BUILD_DIR/piko_tests"
+    "$ROOT_DIR/tests/test_core.cpp" -framework Security -framework CoreFoundation -pthread -o "$BUILD_DIR/piko_tests"
 clang++ -arch "$HOST_ARCH" "${COMMON_FLAGS[@]}" "${OBJCXX_EXTRA[@]}" \
     "${HOST_CORE_OBJS[@]}" "$HOST_OBJ_DIR/cg_canvas.o" "$ROOT_DIR/tests/render_preview.mm" \
     "${FRAMEWORKS[@]}" -o "$BUILD_DIR/render_preview"

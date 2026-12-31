@@ -1002,7 +1002,11 @@ void draw_tab_tray(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
                 }
             }
         } else {
-            draw_text_vcenter(c, s.tray.qr_active ? "..." : tr_text(lang, "Paused", "Durduruldu"),
+            draw_text_vcenter(c, s.tray.qr_uploading
+                                     ? "..."
+                                     : (s.tray.qr_internet_mode
+                                            ? tr_text(lang, "Confirm", "Onay")
+                                            : (s.tray.qr_active ? "..." : tr_text(lang, "Paused", "Durduruldu"))),
                               qr_card, 11.5f, FontWeight::SemiBold, false, Color::rgba(56, 56, 62), TextAlign::Center);
         }
 
@@ -1032,12 +1036,12 @@ void draw_tab_tray(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
         add_hit(out_hits, r_net, HitAction::TraySetQrNetworkMode, 1);
 
         draw_text_vcenter(c, s.tray.qr_internet_mode
-                                 ? tr_text(lang, "Works from any different network · 1-hour temporary link.",
-                                           "Farklı ağdan okutulabilir · 1 saatlik geçici link.")
-                                 : tr_text(lang, "Instant local transfer · Keep both devices on the same Wi-Fi.",
-                                           "Anında yerel aktarım · İki cihaz aynı Wi-Fi ağında olmalıdır."),
+                                 ? tr_text(lang, "Public 3rd-party upload (1h) · Anyone with link can download.",
+                                           "Herkese açık 3. parti sunucuya yüklenir (1 saat) · Gizli dosya atmayın.")
+                                 : tr_text(lang, "Private local transfer · Keep both devices on the same Wi-Fi.",
+                                           "Yerel güvenli aktarım · İki cihaz aynı Wi-Fi ağında olmalıdır."),
                           Rect{info.x + 14.0f, info.y + 41.0f, info.w - 28.0f, 16.0f},
-                          9.8f, FontWeight::Regular, false, muted);
+                          9.6f, FontWeight::Medium, false, s.tray.qr_internet_mode ? white : muted);
 
         if (!s.tray.qr_url.empty()) {
             Rect r_url{info.x + 14.0f, info.y + 62.0f, info.w - 28.0f, 26.0f};
@@ -1058,8 +1062,8 @@ void draw_tab_tray(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
         if (s.tray.qr_uploading) {
             st_txt = tr_text(lang, "Uploading temporary link...", "Geçici link oluşturuluyor...");
         } else if (s.tray.qr_internet_mode) {
-            st_txt = s.tray.qr_active ? tr_text(lang, "QR ready (1h)", "QR hazır (1 saat)")
-                                      : tr_text(lang, "Ready to upload", "Yüklemeye hazır");
+            st_txt = s.tray.qr_active ? tr_text(lang, "Public 3rd-party QR (1h)", "Herkese açık QR (1 saat)")
+                                      : tr_text(lang, "Uploads to public temp host", "3. parti sunucuya yükler");
         } else {
             st_txt = s.tray.qr_active
                          ? (tr_text(lang, "Sharing active", "Paylaşım aktif") +
@@ -1078,7 +1082,7 @@ void draw_tab_tray(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
         }
         Rect r_tog{info.x + info.w - 92.0f, by, 78.0f, 26.0f};
         std::string tog_lbl = s.tray.qr_internet_mode
-                                  ? tr_text(lang, "Refresh", "Yenile")
+                                  ? (s.tray.qr_active ? tr_text(lang, "Refresh", "Yenile") : tr_text(lang, "Upload", "Yükle"))
                                   : (s.tray.qr_active ? tr_text(lang, "Stop", "Durdur") : tr_text(lang, "Start", "Başlat"));
         bool act_style = !s.tray.qr_active;
         draw_pill_btn(c, r_tog, tog_lbl,

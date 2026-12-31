@@ -66,6 +66,8 @@ if(APPLE)
         "-framework ApplicationServices"
         "-framework UniformTypeIdentifiers"
         "-framework UserNotifications"
+        "-framework Security"
+        "-framework CoreFoundation"
     )
     target_compile_options(piko-island PRIVATE -Wunguarded-availability-new -Werror=unguarded-availability-new)
     set_target_properties(piko-island PROPERTIES
@@ -122,6 +124,8 @@ if(MSVC)
 endif()
 if(WIN32)
     target_link_libraries(piko_tests PRIVATE ws2_32 bcrypt crypt32)
+elseif(APPLE)
+    target_link_libraries(piko_tests PRIVATE "-framework Security" "-framework CoreFoundation" pthread)
 elseif(UNIX)
     target_link_libraries(piko_tests PRIVATE pthread)
 endif()

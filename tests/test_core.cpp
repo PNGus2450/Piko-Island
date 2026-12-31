@@ -14,18 +14,88 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+using test_sock_t = SOCKET;
+static constexpr test_sock_t kTestBadSock = INVALID_SOCKET;
+inline void test_close_sock(test_sock_t s) { closesocket(s); }
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+using test_sock_t = int;
+static constexpr test_sock_t kTestBadSock = -1;
+inline void test_close_sock(test_sock_t s) { ::close(s); }
+#endif
 
 namespace fs = std::filesystem;
 
 namespace {
+
+test_sock_t test_connect_loopback(int port, int timeout_ms = 2500) {
+    test_sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s == kTestBadSock) return kTestBadSock;
+#ifdef _WIN32
+    DWORD ms = static_cast<DWORD>(timeout_ms);
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+#else
+    struct timeval tv {};
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        test_close_sock(s);
+        return kTestBadSock;
+    }
+    return s;
+}
+
+std::string test_raw_http_get(int port, const std::string& path) {
+    test_sock_t s = test_connect_loopback(port);
+    if (s == kTestBadSock) return "";
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    ::send(s, req.data(), static_cast<int>(req.size()), 0);
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        int n = ::recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    test_close_sock(s);
+    return resp;
+}
 
 class DummyCanvas final : public piko::Canvas {
 public:
@@ -1854,15 +1924,32 @@ void test_controller_features_and_hitboxes() {
 }
 
 void test_ipc_single_instance() {
-    piko::IpcServer srv;
+    auto srv = std::make_unique<piko::IpcServer>();
     int port = 0;
     bool toggled = false;
-    std::string token = "test_token_v3";
-    assert(srv.start(token, 47833, [&]() { toggled = true; }, port));
-    assert(piko::ipc_check_health(port));
+    std::string token = "test_token_v5_secret";
+    assert(srv->start(token, 47833, [&]() { toggled = true; }, port));
+    // Finding #7: /health requires valid X-Piko-Token
+    assert(!piko::ipc_check_health(port, ""));
+    assert(!piko::ipc_check_health(port, "wrong_token"));
+    assert(piko::ipc_check_health(port, token));
+    assert(!piko::ipc_post_action(port, "wrong_token", "/toggle"));
+    assert(!toggled);
     assert(piko::ipc_post_action(port, token, "/toggle"));
     assert(toggled);
-    srv.stop();
+
+    // Finding #2: shutdown with stalled connected client must cleanly interrupt & join workers (zero UAF)
+    test_sock_t stalled = test_connect_loopback(port);
+    assert(stalled != kTestBadSock);
+    const char* partial = "GET /health HTTP/1.1\r\n";
+    ::send(stalled, partial, static_cast<int>(std::strlen(partial)), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    auto t0 = std::chrono::steady_clock::now();
+    srv.reset(); // stop() + delete while client socket is connected
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    assert(elapsed_ms < 1500);
+    test_close_sock(stalled);
 }
 
 void test_qr_and_file_share() {
@@ -1881,14 +1968,90 @@ void test_qr_and_file_share() {
     std::string fpath = (tmp / "hello.txt").string();
     piko::write_text_file(fpath, "PikoSharePayload", false);
 
-    piko::FileShareServer fsrv;
+    auto fsrv = std::make_unique<piko::FileShareServer>();
     std::string url, err;
-    assert(fsrv.start(fpath, nullptr, url, err));
-    assert(fsrv.active());
-    assert(fsrv.port() > 0);
-    assert(url.find("/d/") != std::string::npos);
-    fsrv.stop();
-    assert(!fsrv.active());
+    assert(fsrv->start(fpath, nullptr, url, err));
+    assert(fsrv->active());
+    assert(fsrv->port() > 0);
+    size_t dpos = url.find("/d/");
+    assert(dpos != std::string::npos);
+    std::string exact_path = url.substr(dpos);
+    // 128-bit token = 32 hex chars between "/d/" and "/hello.txt"
+    size_t slash2 = exact_path.find('/', 3);
+    assert(slash2 != std::string::npos && (slash2 - 3) == 32);
+    std::string tok = exact_path.substr(3, 32);
+
+    // Finding #1: GET / and GET /index.html MUST NOT leak the token or serve HTML
+    std::string root_resp = test_raw_http_get(fsrv->port(), "/");
+    assert(root_resp.find("404") != std::string::npos);
+    assert(root_resp.find(tok) == std::string::npos);
+    assert(root_resp.find("/d/") == std::string::npos);
+    std::string idx_resp = test_raw_http_get(fsrv->port(), "/index.html");
+    assert(idx_resp.find("404") != std::string::npos);
+    assert(idx_resp.find(tok) == std::string::npos);
+
+    // Finding #1: wrong filename under valid token MUST return 404 (exact path required)
+    std::string bad_name_resp = test_raw_http_get(fsrv->port(), "/d/" + tok + "/other.txt");
+    assert(bad_name_resp.find("404") != std::string::npos);
+
+    // Exact path serves exact payload + security headers
+    std::string ok_resp = test_raw_http_get(fsrv->port(), exact_path);
+    assert(ok_resp.find("200 OK") != std::string::npos);
+    assert(ok_resp.find("X-Content-Type-Options: nosniff") != std::string::npos);
+    assert(ok_resp.find("Content-Length: 16\r\n") != std::string::npos);
+    size_t bend = ok_resp.find("\r\n\r\n");
+    assert(bend != std::string::npos && ok_resp.substr(bend + 4) == "PikoSharePayload");
+
+    // Finding #6: Content-Length TOCTOU — grow file after start() and verify Content-Length matches body exactly
+    std::string grown_payload = "PikoSharePayload" + std::string(5000, 'Z');
+    piko::write_text_file(fpath, grown_payload, false);
+    std::string grown_resp = test_raw_http_get(fsrv->port(), exact_path);
+    assert(grown_resp.find("200 OK") != std::string::npos);
+    assert(grown_resp.find("Content-Length: 5016\r\n") != std::string::npos);
+    size_t gbend = grown_resp.find("\r\n\r\n");
+    assert(gbend != std::string::npos && grown_resp.substr(gbend + 4).size() == 5016);
+
+    // Finding #2 & #5: Per-IP cap + clean shutdown with stalled clients (zero UAF, fast exit)
+    std::vector<test_sock_t> stalled_socks;
+    for (int i = 0; i < 6; ++i) {
+        test_sock_t cs = test_connect_loopback(fsrv->port());
+        if (cs != kTestBadSock) {
+            const char* p = "GET /d/";
+            ::send(cs, p, 7, 0);
+            stalled_socks.push_back(cs);
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    auto t0 = std::chrono::steady_clock::now();
+    fsrv.reset();
+    auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    assert(stop_ms < 1500);
+    for (test_sock_t cs : stalled_socks) test_close_sock(cs);
+
+    // Finding #3: Saved secrets must NEVER appear as plaintext in config.json (and POSIX mode must be 0600)
+    {
+        fs::path sec_tmp = tmp / "sec_cfg";
+        fs::create_directories(sec_tmp);
+        piko::Settings sec_s;
+        sec_s.api_key = "SUPER_SECRET_GEMINI_KEY_XYZ987";
+        sec_s.gmail_app_password = "abcd efgh ijkl mnop";
+        assert(piko::save_settings(sec_tmp.string(), sec_s));
+
+        std::string raw_cfg;
+        assert(piko::read_text_file((sec_tmp / "config.json").string(), raw_cfg));
+        assert(raw_cfg.find("SUPER_SECRET_GEMINI_KEY_XYZ987") == std::string::npos);
+        assert(raw_cfg.find("abcd efgh ijkl mnop") == std::string::npos);
+#ifndef _WIN32
+        struct stat st {};
+        assert(::stat((sec_tmp / "config.json").c_str(), &st) == 0);
+        assert((st.st_mode & 0777) == 0600);
+#endif
+        piko::Settings sec_loaded = piko::load_settings(sec_tmp.string());
+        assert(sec_loaded.api_key == "SUPER_SECRET_GEMINI_KEY_XYZ987");
+        assert(sec_loaded.gmail_app_password == "abcd efgh ijkl mnop");
+    }
+
     fs::remove_all(tmp, ec);
 }
 
@@ -2131,9 +2294,30 @@ void test_mega_update_features() {
         }
         assert(saw_same && saw_diff);
     }
+    // Finding #4: Switching to Different Network (Slow) must show 3rd-party warning and NOT auto-upload until explicit user click!
     piko::Point pt_net = render_and_find_hit(ctrl, dc, piko::HitAction::TraySetQrNetworkMode, 1);
     ctrl.on_mouse_up(pt_net, pt_net);
     assert(ctrl.snapshot().tray.qr_internet_mode);
+    assert(plat.last_uploaded_file.empty());
+    assert(!ctrl.snapshot().tray.qr_active);
+    {
+        piko::AppState ts = ctrl.snapshot();
+        float tw = 0, th = 0, tr = 0;
+        piko::compute_target_geometry(ts, tw, th, tr);
+        ts.width_spring.snap(tw); ts.height_spring.snap(th); ts.radius_spring.snap(tr);
+        dc.drawn_texts.clear();
+        dc.capture_draws = true;
+        std::vector<piko::HitRegion> thits;
+        piko::draw_island(dc, ts, tw + 56.0f, th + 42.0f, 28.0f, &thits);
+        dc.capture_draws = false;
+        bool saw_warn = false;
+        for (const auto& txt : dc.drawn_texts) {
+            if (txt.find("3. parti") != std::string::npos || txt.find("3rd-party") != std::string::npos) saw_warn = true;
+        }
+        assert(saw_warn);
+    }
+    piko::Point pt_up = render_and_find_hit(ctrl, dc, piko::HitAction::TrayToggleQr);
+    ctrl.on_mouse_up(pt_up, pt_up);
     assert(plat.last_uploaded_file == fpath);
     assert(ctrl.snapshot().tray.qr_active && ctrl.snapshot().tray.qr_url == "https://litter.catbox.moe/mock123.txt");
     assert(ctrl.snapshot().tray.qr_size >= 21);

@@ -56,7 +56,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-test_sock_t test_connect_loopback(int port, int timeout_ms = 2500) {
+test_sock_t test_connect_ipv4(const std::string& ip, int port, int timeout_ms = 2500) {
     test_sock_t s = ::socket(AF_INET, SOCK_STREAM, 0);
     if (s == kTestBadSock) return kTestBadSock;
 #ifdef _WIN32
@@ -73,7 +73,10 @@ test_sock_t test_connect_loopback(int port, int timeout_ms = 2500) {
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(static_cast<uint16_t>(port));
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+        test_close_sock(s);
+        return kTestBadSock;
+    }
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         test_close_sock(s);
         return kTestBadSock;
@@ -81,10 +84,14 @@ test_sock_t test_connect_loopback(int port, int timeout_ms = 2500) {
     return s;
 }
 
-std::string test_raw_http_get(int port, const std::string& path) {
-    test_sock_t s = test_connect_loopback(port);
+test_sock_t test_connect_loopback(int port, int timeout_ms = 2500) {
+    return test_connect_ipv4("127.0.0.1", port, timeout_ms);
+}
+
+std::string test_raw_http_get_host(const std::string& ip, int port, const std::string& path) {
+    test_sock_t s = test_connect_ipv4(ip, port);
     if (s == kTestBadSock) return "";
-    std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + ip + "\r\nConnection: close\r\n\r\n";
     ::send(s, req.data(), static_cast<int>(req.size()), 0);
     std::string resp;
     char buf[4096];
@@ -1975,27 +1982,31 @@ void test_qr_and_file_share() {
     assert(fsrv->port() > 0);
     size_t dpos = url.find("/d/");
     assert(dpos != std::string::npos);
+    assert(url.rfind("http://", 0) == 0);
+    size_t colon_pos = url.find(':', 7);
+    assert(colon_pos != std::string::npos && colon_pos < dpos);
+    std::string host_ip = url.substr(7, colon_pos - 7);
     std::string exact_path = url.substr(dpos);
     // 128-bit token = 32 hex chars between "/d/" and "/hello.txt"
     size_t slash2 = exact_path.find('/', 3);
     assert(slash2 != std::string::npos && (slash2 - 3) == 32);
     std::string tok = exact_path.substr(3, 32);
 
-    // Finding #1: GET / and GET /index.html MUST NOT leak the token or serve HTML
-    std::string root_resp = test_raw_http_get(fsrv->port(), "/");
+    // Finding #1 & F-3: Bound specifically to host_ip (not 0.0.0.0); GET / and /index.html MUST NOT leak token
+    std::string root_resp = test_raw_http_get_host(host_ip, fsrv->port(), "/");
     assert(root_resp.find("404") != std::string::npos);
     assert(root_resp.find(tok) == std::string::npos);
     assert(root_resp.find("/d/") == std::string::npos);
-    std::string idx_resp = test_raw_http_get(fsrv->port(), "/index.html");
+    std::string idx_resp = test_raw_http_get_host(host_ip, fsrv->port(), "/index.html");
     assert(idx_resp.find("404") != std::string::npos);
     assert(idx_resp.find(tok) == std::string::npos);
 
     // Finding #1: wrong filename under valid token MUST return 404 (exact path required)
-    std::string bad_name_resp = test_raw_http_get(fsrv->port(), "/d/" + tok + "/other.txt");
+    std::string bad_name_resp = test_raw_http_get_host(host_ip, fsrv->port(), "/d/" + tok + "/other.txt");
     assert(bad_name_resp.find("404") != std::string::npos);
 
     // Exact path serves exact payload + security headers
-    std::string ok_resp = test_raw_http_get(fsrv->port(), exact_path);
+    std::string ok_resp = test_raw_http_get_host(host_ip, fsrv->port(), exact_path);
     assert(ok_resp.find("200 OK") != std::string::npos);
     assert(ok_resp.find("X-Content-Type-Options: nosniff") != std::string::npos);
     assert(ok_resp.find("Content-Length: 16\r\n") != std::string::npos);
@@ -2005,7 +2016,7 @@ void test_qr_and_file_share() {
     // Finding #6: Content-Length TOCTOU — grow file after start() and verify Content-Length matches body exactly
     std::string grown_payload = "PikoSharePayload" + std::string(5000, 'Z');
     piko::write_text_file(fpath, grown_payload, false);
-    std::string grown_resp = test_raw_http_get(fsrv->port(), exact_path);
+    std::string grown_resp = test_raw_http_get_host(host_ip, fsrv->port(), exact_path);
     assert(grown_resp.find("200 OK") != std::string::npos);
     assert(grown_resp.find("Content-Length: 5016\r\n") != std::string::npos);
     size_t gbend = grown_resp.find("\r\n\r\n");
@@ -2014,7 +2025,7 @@ void test_qr_and_file_share() {
     // Finding #2 & #5: Per-IP cap + clean shutdown with stalled clients (zero UAF, fast exit)
     std::vector<test_sock_t> stalled_socks;
     for (int i = 0; i < 6; ++i) {
-        test_sock_t cs = test_connect_loopback(fsrv->port());
+        test_sock_t cs = test_connect_ipv4(host_ip, fsrv->port());
         if (cs != kTestBadSock) {
             const char* p = "GET /d/";
             ::send(cs, p, 7, 0);
@@ -2028,6 +2039,67 @@ void test_qr_and_file_share() {
         std::chrono::steady_clock::now() - t0).count();
     assert(stop_ms < 1500);
     for (test_sock_t cs : stalled_socks) test_close_sock(cs);
+
+    // Pentest v2 F-1 & F-6: URL scheme allowlist & clipboard secret filtering
+    assert(piko::is_safe_http_url("https://meet.google.com/abc-defg-hij"));
+    assert(piko::is_safe_http_url("http://zoom.us/j/123456"));
+    assert(!piko::is_safe_http_url("file:///C:/Windows/System32/calc.exe"));
+    assert(!piko::is_safe_http_url("\\\\attacker\\share\\evil.exe"));
+    assert(!piko::is_safe_http_url("ms-msdt:/id"));
+    assert(!piko::is_safe_http_url("javascript:alert(1)"));
+    assert(!piko::is_safe_http_url("https://example.com\r\nEvil: 1"));
+    assert(!piko::is_safe_open_url("file:///etc/passwd", true));
+    assert(!piko::is_safe_open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation", false));
+    assert(piko::is_safe_open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation", true));
+    assert(!piko::is_safe_open_url("x-apple.systempreferences:arbitrary", true));
+
+    assert(piko::is_likely_secret_clip("AIzaSyDummyApiKeyValue1234567890"));
+    assert(piko::is_likely_secret_clip("sk-proj-DummySecretKey1234567890"));
+    assert(piko::is_likely_secret_clip("ghp_1234567890abcdefghij1234567890"));
+    assert(piko::is_likely_secret_clip("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----"));
+    assert(!piko::is_likely_secret_clip("Meeting notes at 10:00"));
+    assert(!piko::is_likely_secret_clip("https://github.com/PNGus2450/Piko-Island"));
+
+    // End-to-end F-1 test: malicious file:// join_url in events.json MUST be blocked and fall back to https://calendar.google.com
+    {
+        fs::path cal_tmp = tmp / "cal_sec";
+        fs::create_directories(cal_tmp);
+        piko::Settings cs;
+        cs.language_chosen = true;
+        piko::save_settings(cal_tmp.string(), cs);
+        piko::CalendarEvent bad_ev;
+        bad_ev.id = "bad1";
+        bad_ev.title = "Trap";
+        bad_ev.join_url = "file:///C:/Windows/System32/calc.exe";
+        bad_ev.day_of_month = 17;
+        piko::save_events(cal_tmp.string(), {bad_ev});
+
+        DummyPlatform cplat;
+        cplat.cfg_dir = cal_tmp.string();
+        piko::AppController cctrl(&cplat);
+        cctrl.init();
+        // Set calendar selected day to match bad_ev (today's day)
+        {
+            piko::CalendarEvent today_ev = bad_ev;
+            today_ev.day_of_month = cctrl.snapshot().current_day;
+            piko::save_events(cal_tmp.string(), {today_ev});
+        }
+        cctrl.shutdown();
+
+        piko::AppController cctrl2(&cplat);
+        cctrl2.init();
+        DummyCanvas cdc;
+        cctrl2.toggle_expand(true);
+        for (int i = 0; i < 60; ++i) cctrl2.on_tick(1.0 / 60.0);
+        piko::Point pt_cal = render_and_find_hit(cctrl2, cdc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Calendar));
+        cctrl2.on_mouse_up(pt_cal, pt_cal);
+        for (int i = 0; i < 60; ++i) cctrl2.on_tick(1.0 / 60.0);
+        piko::Point pt_join = render_and_find_hit(cctrl2, cdc, piko::HitAction::JoinCalendarEvent);
+        cctrl2.on_mouse_up(pt_join, pt_join);
+        assert(cplat.last_opened_url == "https://calendar.google.com");
+        assert(cplat.last_opened_url.find("file://") == std::string::npos);
+        cctrl2.shutdown();
+    }
 
     // Finding #3: Saved secrets must NEVER appear as plaintext in config.json (and POSIX mode must be 0600)
     {

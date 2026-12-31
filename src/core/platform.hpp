@@ -133,6 +133,7 @@ public:
     virtual void set_launch_at_login(bool enabled) = 0;
     virtual void set_text_input_active(bool active) = 0;
     virtual std::string get_clipboard_text() = 0;
+    virtual bool is_clipboard_sensitive() { return false; }
     virtual void set_clipboard_text(const std::string& text) = 0;
     virtual uint64_t clipboard_change_count() = 0;
     virtual void open_url(const std::string& url) = 0;

@@ -295,6 +295,8 @@ bool FileShareServer::start(
         return false;
     }
 
+    std::string lan = detect_lan_ipv4();
+
     fs_sock_t ls = ::socket(AF_INET, SOCK_STREAM, 0);
     if (ls == kInvalidFsSock) {
         out_error = "Failed to open local share socket.";
@@ -303,15 +305,28 @@ bool FileShareServer::start(
     int yes = 1;
     ::setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 
+    // Bind specifically to the active LAN IPv4 interface (never expose across all VPN/guest interfaces via 0.0.0.0).
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(0);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (inet_pton(AF_INET, lan.c_str(), &addr.sin_addr) != 1) {
+        lan = "127.0.0.1";
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
 
-    if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(ls, 16) != 0) {
+    if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        // Safe loopback fallback if interface IP disappeared mid-bind
+        lan = "127.0.0.1";
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::bind(ls, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            close_fs_sock(ls);
+            out_error = "Failed to bind local share port.";
+            return false;
+        }
+    }
+    if (::listen(ls, 16) != 0) {
         close_fs_sock(ls);
-        out_error = "Failed to bind local share port.";
+        out_error = "Failed to listen on local share port.";
         return false;
     }
 
@@ -328,7 +343,6 @@ bool FileShareServer::start(
     }
 
     int bound_port = static_cast<int>(ntohs(bound.sin_port));
-    std::string lan = detect_lan_ipv4();
     // 128-bit CSPRNG secret token (never exposed on root '/')
     std::string tok = generate_random_hex_token(16);
 #ifdef _WIN32

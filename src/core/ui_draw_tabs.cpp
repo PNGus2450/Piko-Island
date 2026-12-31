@@ -1036,8 +1036,8 @@ void draw_tab_tray(Canvas& c, const AppState& s, Rect content, std::vector<HitRe
         add_hit(out_hits, r_net, HitAction::TraySetQrNetworkMode, 1);
 
         draw_text_vcenter(c, s.tray.qr_internet_mode
-                                 ? tr_text(lang, "Public 3rd-party upload (1h) · Anyone with link can download.",
-                                           "Herkese açık 3. parti sunucuya yüklenir (1 saat) · Gizli dosya atmayın.")
+                                 ? tr_text(lang, "Public 3rd-party host (1h, unencrypted) · Avoid private files.",
+                                           "Herkese açık 3. parti sunucu (1 saat, şifresiz) · Gizli dosya atmayın.")
                                  : tr_text(lang, "Private local transfer · Keep both devices on the same Wi-Fi.",
                                            "Yerel güvenli aktarım · İki cihaz aynı Wi-Fi ağında olmalıdır."),
                           Rect{info.x + 14.0f, info.y + 41.0f, info.w - 28.0f, 16.0f},

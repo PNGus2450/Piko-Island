@@ -793,6 +793,75 @@ std::string build_gmail_message_url(const std::string& account_email, const Mail
     return build_gmail_web_url(account_email, "#inbox");
 }
 
+bool is_safe_http_url(const std::string& url) {
+    if (url.empty() || url.size() > 4096) return false;
+    for (unsigned char ch : url) {
+        if (ch <= 0x20 || ch == 0x7F) return false;
+    }
+    size_t scheme_len = 0;
+    if (url.size() >= 8) {
+        std::string p8 = to_lower_copy(url.substr(0, 8));
+        if (p8 == "https://") scheme_len = 8;
+    }
+    if (scheme_len == 0 && url.size() >= 7) {
+        std::string p7 = to_lower_copy(url.substr(0, 7));
+        if (p7 == "http://") scheme_len = 7;
+    }
+    if (scheme_len == 0 || url.size() <= scheme_len) return false;
+    char host0 = url[scheme_len];
+    if (host0 == '/' || host0 == '\\' || host0 == '?' || host0 == '#') return false;
+    return true;
+}
+
+bool is_safe_open_url(const std::string& url, bool is_macos) {
+    if (is_safe_http_url(url)) return true;
+    if (is_macos && url == "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
+        return true;
+    }
+    return false;
+}
+
+bool is_likely_secret_clip(const std::string& text) {
+    if (text.empty()) return false;
+    if (text.find("-----BEGIN ") != std::string::npos && text.find("PRIVATE KEY-----") != std::string::npos) {
+        return true;
+    }
+    size_t a = 0;
+    while (a < text.size() && std::isspace(static_cast<unsigned char>(text[a]))) ++a;
+    size_t b = text.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(text[b - 1]))) --b;
+    if (b <= a) return false;
+    std::string tok = text.substr(a, b - a);
+    bool has_ws = false;
+    for (unsigned char ch : tok) {
+        if (std::isspace(ch)) { has_ws = true; break; }
+    }
+    if (!has_ws && tok.size() >= 20) {
+        if (tok.rfind("sk-", 0) == 0 ||
+            tok.rfind("AIza", 0) == 0 ||
+            tok.rfind("ghp_", 0) == 0 ||
+            tok.rfind("gho_", 0) == 0 ||
+            tok.rfind("ghu_", 0) == 0 ||
+            tok.rfind("github_pat_", 0) == 0 ||
+            tok.rfind("xoxb-", 0) == 0 ||
+            tok.rfind("xoxp-", 0) == 0) {
+            return true;
+        }
+        if (tok.size() == 20 && tok.rfind("AKIA", 0) == 0) {
+            bool all_up = true;
+            for (size_t i = 4; i < 20; ++i) {
+                unsigned char ch = static_cast<unsigned char>(tok[i]);
+                if (!((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
+                    all_up = false;
+                    break;
+                }
+            }
+            if (all_up) return true;
+        }
+    }
+    return false;
+}
+
 bool parse_browser_media_tab(
     const std::string& browser,
     const std::string& title,
@@ -1876,7 +1945,7 @@ ChatSession* AppController::find_chat_session_locked(uint64_t id) {
 }
 
 void AppController::push_clip_locked(const std::string& text) {
-    if (text.empty()) return;
+    if (text.empty() || is_likely_secret_clip(text)) return;
     ClipItem item = classify_clip_text(text, now_epoch());
     for (auto it = state_.clips.begin(); it != state_.clips.end(); ++it) {
         if (it->text == item.text) {
@@ -2347,7 +2416,9 @@ void AppController::on_second_tick() {
     std::string new_clip;
     if (platform_ && clip_seq != 0 && clip_seq != last_clip_seq_) {
         last_clip_seq_ = clip_seq;
-        new_clip = platform_->get_clipboard_text();
+        if (!platform_->is_clipboard_sensitive()) {
+            new_clip = platform_->get_clipboard_text();
+        }
     }
 
     bool fullscreen_active = false;
@@ -5281,7 +5352,7 @@ void AppController::handle_hit_action(const HitRegion& hit) {
             }
             case HitAction::JoinCalendarEvent:
                 for (const auto& ev : state_.events) {
-                    if (ev.day_of_month == state_.selected_day && !ev.join_url.empty()) {
+                    if (ev.day_of_month == state_.selected_day && is_safe_http_url(ev.join_url)) {
                         open_url_str = ev.join_url;
                         break;
                     }
@@ -5683,7 +5754,9 @@ void AppController::handle_hit_action(const HitRegion& hit) {
     if (set_login && platform_) platform_->set_launch_at_login(login_val);
     if (need_text && platform_) platform_->set_text_input_active(need_text_val);
     if (!copy_clip_text.empty() && platform_) platform_->set_clipboard_text(copy_clip_text);
-    if (!open_url_str.empty() && platform_) platform_->open_url(open_url_str);
+    if (!open_url_str.empty() && platform_ && is_safe_open_url(open_url_str, snap.is_macos)) {
+        platform_->open_url(open_url_str);
+    }
     if (!reveal_path_str.empty() && platform_) platform_->reveal_file(reveal_path_str);
     if (!launch_app_path.empty() && platform_) platform_->launch_application(launch_app_path);
     if (!cmd_media.empty() && platform_) {

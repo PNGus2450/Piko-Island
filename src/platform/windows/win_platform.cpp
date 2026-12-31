@@ -1854,6 +1854,30 @@ public:
         return out;
     }
 
+    bool is_clipboard_sensitive() override {
+        static UINT fmt_exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        static UINT fmt_ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+        static UINT fmt_history = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+        if ((fmt_exclude && IsClipboardFormatAvailable(fmt_exclude)) ||
+            (fmt_ignore && IsClipboardFormatAvailable(fmt_ignore))) {
+            return true;
+        }
+        if (fmt_history && IsClipboardFormatAvailable(fmt_history)) {
+            if (OpenClipboard(hwnd_)) {
+                bool disallowed = false;
+                HANDLE h = GetClipboardData(fmt_history);
+                if (h) {
+                    const DWORD* v = static_cast<const DWORD*>(GlobalLock(h));
+                    if (v && *v == 0) disallowed = true;
+                    if (v) GlobalUnlock(h);
+                }
+                CloseClipboard();
+                if (disallowed) return true;
+            }
+        }
+        return false;
+    }
+
     void set_clipboard_text(const std::string& text) override {
         std::wstring w = utf8_to_wide(text);
         if (!OpenClipboard(hwnd_)) return;
@@ -1877,6 +1901,7 @@ public:
     }
 
     void open_url(const std::string& url) override {
+        if (!is_safe_open_url(url, false)) return;
         std::wstring w = utf8_to_wide(url);
         if (!w.empty()) {
             ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1884,8 +1909,13 @@ public:
     }
 
     void reveal_file(const std::string& path) override {
-        std::wstring arg = L"/select,\"" + utf8_to_wide(path) + L"\"";
-        ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+        std::wstring w = utf8_to_wide(path);
+        if (w.empty()) return;
+        PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(w.c_str());
+        if (pidl) {
+            SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+            ILFree(pidl);
+        }
     }
 
     bool is_fullscreen_app_active() override {

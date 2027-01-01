@@ -684,6 +684,7 @@ Settings load_settings(const std::string& config_dir) {
     s.hover_to_expand = j.get("hover_to_expand").as_bool(s.hover_to_expand);
     s.weather_enabled = j.get("weather_enabled").as_bool(s.weather_enabled);
     s.launch_at_login = j.get("launch_at_login").as_bool(s.launch_at_login);
+    s.macos_accessibility_prompted = j.get("macos_accessibility_prompted").as_bool(false);
 
     std::string lang = j.get("language").as_string_or("en");
     s.language = language_from_code(lang);
@@ -735,6 +736,7 @@ Settings load_settings(const std::string& config_dir) {
     s.hw_show_gpu_usage = j.get("hw_show_gpu_usage").as_bool(s.hw_show_gpu_usage);
     s.hw_show_gpu_temp = j.get("hw_show_gpu_temp").as_bool(s.hw_show_gpu_temp);
     s.hw_on_left = j.get("hw_on_left").as_bool(s.hw_on_left);
+    s.show_spotlight_button = j.get("show_spotlight_button").as_bool(s.show_spotlight_button);
     s.apps_max_count = sanitize_apps_max_count(j.get("apps_max_count").as_int(cfg_ver < 5 ? 8 : s.apps_max_count));
 
     const Json& to_v = j.get("tab_order");
@@ -756,7 +758,7 @@ Settings load_settings(const std::string& config_dir) {
     const Json& hk_v = j.get("hotkeys");
     if (hk_v.is_array()) {
         const auto& arr = hk_v.as_array();
-        for (size_t i = 0; i < 5 && i < arr.size(); ++i) {
+        for (int i = 0; i < kHotkeyCount && static_cast<size_t>(i) < arr.size(); ++i) {
             if (arr[i].is_object()) {
                 s.hotkeys[i].mods = static_cast<uint32_t>(std::max(0, arr[i].get("mods").as_int(0)));
                 s.hotkeys[i].vk = static_cast<uint32_t>(std::max(0, arr[i].get("vk").as_int(0)));
@@ -827,6 +829,7 @@ bool save_settings(const std::string& config_dir, const Settings& s) {
     j["hover_to_expand"] = s.hover_to_expand;
     j["weather_enabled"] = s.weather_enabled;
     j["launch_at_login"] = s.launch_at_login;
+    j["macos_accessibility_prompted"] = s.macos_accessibility_prompted;
     j["language"] = language_code(s.language);
     j["language_chosen"] = s.language_chosen;
     j["top_offset_mode"] = s.top_offset_mode;
@@ -841,6 +844,7 @@ bool save_settings(const std::string& config_dir, const Settings& s) {
     j["hw_show_gpu_usage"] = s.hw_show_gpu_usage;
     j["hw_show_gpu_temp"] = s.hw_show_gpu_temp;
     j["hw_on_left"] = s.hw_on_left;
+    j["show_spotlight_button"] = s.show_spotlight_button;
     j["apps_max_count"] = sanitize_apps_max_count(s.apps_max_count);
     {
         Json ord = Json::array();
@@ -852,7 +856,7 @@ bool save_settings(const std::string& config_dir, const Settings& s) {
     }
     {
         Json hks = Json::array();
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < kHotkeyCount; ++i) {
             Json o = Json::object();
             o["mods"] = static_cast<int>(s.hotkeys[i].mods);
             o["vk"] = static_cast<int>(s.hotkeys[i].vk);

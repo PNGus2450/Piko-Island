@@ -122,13 +122,22 @@ inline GlassTheme& active_glass_theme_tls() {
     return theme;
 }
 
+inline bool& active_is_macos_tls() {
+    thread_local bool is_mac = false;
+    return is_mac;
+}
+
 struct ScopedGlassTheme {
     GlassTheme prev;
-    explicit ScopedGlassTheme(GlassTheme next) : prev(active_glass_theme_tls()) {
+    bool prev_mac;
+    explicit ScopedGlassTheme(GlassTheme next, bool is_mac = false)
+        : prev(active_glass_theme_tls()), prev_mac(active_is_macos_tls()) {
         active_glass_theme_tls() = next;
+        active_is_macos_tls() = is_mac;
     }
     ~ScopedGlassTheme() {
         active_glass_theme_tls() = prev;
+        active_is_macos_tls() = prev_mac;
     }
 };
 

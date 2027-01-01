@@ -122,10 +122,10 @@ void draw_tab_music(Canvas& c, const AppState& s, Rect content, std::vector<HitR
 
     // Corner-anchored bottom-right Volume Control Glass Capsule (shared across active & idle states)
     const float ctrl_cy = card.y + card.h - 33.0f;
-    const float tbar_w = 244.0f;
-    const float gap_tv = 12.0f;
+    const float tbar_w = 152.0f;
+    const float gap_tv = 14.0f;
     const float right_edge = card.x + card.w - 12.0f;
-    const float vbar_w = std::min(182.0f, std::max(126.0f, (right_edge - rx) - tbar_w - gap_tv));
+    const float vbar_w = std::min(200.0f, std::max(136.0f, (right_edge - rx) - tbar_w - gap_tv));
     Rect vbar{right_edge - vbar_w, ctrl_cy - 22.0f, vbar_w, 44.0f};
 
     auto draw_volume_capsule = [&]() {
@@ -264,15 +264,25 @@ void draw_tab_music(Canvas& c, const AppState& s, Rect content, std::vector<HitR
                 HitAction::MediaSeekTrack, 0);
     }
 
-    // Unified Transport Bar (Prev | -10s | Play/Pause | +10s | Next) + Right Corner Volume Capsule
+    // Minimal Symmetrical Transport Bar (Prev | Play/Pause | Next) + Right Corner Volume Capsule
     float tbar_avail = std::max(tbar_w, (vbar.x - gap_tv) - rx);
     float cx = rx + tbar_avail * 0.5f;
     Rect tbar{cx - tbar_w * 0.5f, ctrl_cy - 22.0f, tbar_w, 44.0f};
     c.fill_rounded_rect(tbar, 22.0f, 22.0f, 22.0f, 22.0f, tp.input_bg);
     c.stroke_rounded_rect(tbar, 22.0f, 22.0f, 22.0f, 22.0f, tp.border, 1.0f);
 
+    bool hov_prev = (s.hovered_action == HitAction::MediaPrev);
+    bool hov_play = (s.hovered_action == HitAction::MediaPlayPause);
+    bool hov_next = (s.hovered_action == HitAction::MediaNext);
+
+    Rect r_prev{cx - 64.0f, ctrl_cy - 15.0f, 36.0f, 30.0f};
+    c.fill_rounded_rect(r_prev, 15.0f, 15.0f, 15.0f, 15.0f, hov_prev ? tp.card_hover : tp.pill_bg);
+    c.stroke_rounded_rect(r_prev, 15.0f, 15.0f, 15.0f, 15.0f, hov_prev ? tp.border_strong : tp.border, 1.0f);
+    draw_icon_prev(c, {r_prev.x + 18.0f, ctrl_cy}, 11.5f, hov_prev ? tp.hi : tp.text);
+    add_hit(out_hits, r_prev, HitAction::MediaPrev);
+
     Rect r_play{cx - 19.0f, ctrl_cy - 19.0f, 38.0f, 38.0f};
-    c.fill_circle({cx, ctrl_cy}, 19.0f, tp.pill_active_bg);
+    c.fill_circle({cx, ctrl_cy}, 19.0f, hov_play ? tp.hi : tp.pill_active_bg);
     if (s.media.playing) {
         draw_icon_pause(c, {cx, ctrl_cy}, 14.0f, tp.pill_active_text);
     } else {
@@ -280,24 +290,10 @@ void draw_tab_music(Canvas& c, const AppState& s, Rect content, std::vector<HitR
     }
     add_hit(out_hits, r_play, HitAction::MediaPlayPause);
 
-    Rect r_sb{cx - 72.0f, ctrl_cy - 14.0f, 42.0f, 28.0f};
-    draw_pill_btn(c, r_sb, "-10s", tp.pill_bg, tp.border, tp.text, 10.0f, FontWeight::SemiBold);
-    add_hit(out_hits, r_sb, HitAction::MediaSeekBack);
-
-    Rect r_sf{cx + 30.0f, ctrl_cy - 14.0f, 42.0f, 28.0f};
-    draw_pill_btn(c, r_sf, "+10s", tp.pill_bg, tp.border, tp.text, 10.0f, FontWeight::SemiBold);
-    add_hit(out_hits, r_sf, HitAction::MediaSeekForward);
-
-    Rect r_prev{cx - 114.0f, ctrl_cy - 14.0f, 34.0f, 28.0f};
-    c.fill_rounded_rect(r_prev, 14, 14, 14, 14, tp.pill_bg);
-    c.stroke_rounded_rect(r_prev, 14, 14, 14, 14, tp.border, 1.0f);
-    draw_icon_prev(c, {r_prev.x + 17.0f, ctrl_cy}, 11.0f, tp.text);
-    add_hit(out_hits, r_prev, HitAction::MediaPrev);
-
-    Rect r_next{cx + 80.0f, ctrl_cy - 14.0f, 34.0f, 28.0f};
-    c.fill_rounded_rect(r_next, 14, 14, 14, 14, tp.pill_bg);
-    c.stroke_rounded_rect(r_next, 14, 14, 14, 14, tp.border, 1.0f);
-    draw_icon_next(c, {r_next.x + 17.0f, ctrl_cy}, 11.0f, tp.text);
+    Rect r_next{cx + 28.0f, ctrl_cy - 15.0f, 36.0f, 30.0f};
+    c.fill_rounded_rect(r_next, 15.0f, 15.0f, 15.0f, 15.0f, hov_next ? tp.card_hover : tp.pill_bg);
+    c.stroke_rounded_rect(r_next, 15.0f, 15.0f, 15.0f, 15.0f, hov_next ? tp.border_strong : tp.border, 1.0f);
+    draw_icon_next(c, {r_next.x + 18.0f, ctrl_cy}, 11.5f, hov_next ? tp.hi : tp.text);
     add_hit(out_hits, r_next, HitAction::MediaNext);
 
     draw_volume_capsule();
@@ -1836,22 +1832,23 @@ void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<H
         draw_glass_card(c, card_beh, 13.0f, false, false);
 
         struct Row { const char* en; const char* tr; bool val; int param; };
-        Row rows[5] = {
+        Row rows[6] = {
             {"Quiet", "Sessiz Mod", s.settings.quiet_mode, 1},
             {"Hover Expand", "Üzerine Gelince Aç", s.settings.hover_to_expand, 2},
             {"Hide in games", "Oyunlarda gizle", s.settings.hide_in_games, 3},
+            {"Spotlight Button", "Spotlight Butonu", s.settings.show_spotlight_button, 7},
             {"Weather", "Hava Durumu", s.settings.weather_enabled, 5},
             {"Launch at Login", "Açılışta Başlat", s.settings.launch_at_login, 6},
         };
-        const float row_h = card_beh.h / 5.0f;
-        for (int i = 0; i < 5; ++i) {
+        const float row_h = card_beh.h / 6.0f;
+        for (int i = 0; i < 6; ++i) {
             float ry = card_beh.y + static_cast<float>(i) * row_h;
             if (i > 0) {
                 c.draw_line({card_beh.x + 12.0f, ry}, {card_beh.x + card_beh.w - 12.0f, ry}, border, 1.0f);
             }
             draw_text_vcenter(c, tr_text(lang, rows[i].en, rows[i].tr),
                               Rect{card_beh.x + 12.0f, ry, card_beh.w - 58.0f, row_h},
-                              10.6f, FontWeight::Medium, false, white);
+                              10.4f, FontWeight::Medium, false, white);
             Rect rt{card_beh.x + card_beh.w - 44.0f, ry + (row_h - 17.0f) * 0.5f, 32.0f, 17.0f};
             draw_ios_toggle(c, rt, rows[i].val, tp.toggle_off);
             add_hit(out_hits, rt, HitAction::ToggleSettingBool, rows[i].param);
@@ -1920,17 +1917,17 @@ void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<H
                           r_city.inset(10.0f, 0.0f), 11.0f, FontWeight::Regular, false, white);
         add_hit(out_hits, r_city, HitAction::EditWeatherCity);
 
-        // Compact Collapsible Language Selector Row
-        Rect card_lang{detail.x, detail.y + 196.0f, detail.w, 46.0f};
+        // Bottom row: Left = Compact Language selector (aligned with Behavior), Right = Updates card (aligned with Position & Weather)
+        Rect card_lang{detail.x, detail.y + 196.0f, left_w, 46.0f};
         draw_glass_card(c, card_lang, 13.0f, false, s.lang_dropdown_open);
 
         draw_text_vcenter(c, tr_text(lang, "Language", "Dil"),
-                          Rect{card_lang.x + 14.0f, card_lang.y, 180.0f, card_lang.h},
-                          11.0f, FontWeight::Medium, false, white);
+                          Rect{card_lang.x + 12.0f, card_lang.y, 76.0f, card_lang.h},
+                          10.6f, FontWeight::Medium, false, white);
 
         std::string cur_lang_lbl = std::string(language_short_code(lang)) + " · " + language_native_name(lang);
-        float lbtn_w = std::max(176.0f, std::min(248.0f, c.measure_text_width(cur_lang_lbl, 10.6f, FontWeight::SemiBold, false) + 56.0f));
-        Rect r_ldrop{card_lang.x + card_lang.w - lbtn_w - 12.0f, card_lang.y + 9.0f, lbtn_w, 28.0f};
+        float lbtn_w = std::max(138.0f, std::min(card_lang.w - 94.0f, c.measure_text_width(cur_lang_lbl, 10.2f, FontWeight::SemiBold, false) + 50.0f));
+        Rect r_ldrop{card_lang.x + card_lang.w - lbtn_w - 10.0f, card_lang.y + 9.0f, lbtn_w, 28.0f};
         bool lhov = (s.hovered_action == HitAction::ToggleLangDropdown);
         c.fill_rounded_rect(r_ldrop, 9.0f, 9.0f, 9.0f, 9.0f,
                             s.lang_dropdown_open ? tp.pill_active_bg : (lhov ? tp.card_hover : tp.input_bg));
@@ -1938,17 +1935,82 @@ void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<H
                               s.lang_dropdown_open ? tp.pill_active_bg : border, 1.0f);
         Color lfg = s.lang_dropdown_open ? tp.pill_active_text : white;
         if (lang == Language::TR) {
-            draw_turkish_flag(c, Rect{r_ldrop.x + 11.0f, r_ldrop.y + 9.0f, 14.0f, 9.5f});
-            draw_text_vcenter(c, cur_lang_lbl, Rect{r_ldrop.x + 30.0f, r_ldrop.y, r_ldrop.w - 50.0f, r_ldrop.h},
-                              10.4f, FontWeight::SemiBold, false, lfg);
+            draw_turkish_flag(c, Rect{r_ldrop.x + 10.0f, r_ldrop.y + 9.0f, 14.0f, 9.5f});
+            draw_text_vcenter(c, cur_lang_lbl, Rect{r_ldrop.x + 28.0f, r_ldrop.y, r_ldrop.w - 46.0f, r_ldrop.h},
+                              10.1f, FontWeight::SemiBold, false, lfg);
         } else {
-            draw_text_vcenter(c, cur_lang_lbl, Rect{r_ldrop.x + 12.0f, r_ldrop.y, r_ldrop.w - 34.0f, r_ldrop.h},
-                              10.4f, FontWeight::SemiBold, false, lfg);
+            draw_text_vcenter(c, cur_lang_lbl, Rect{r_ldrop.x + 11.0f, r_ldrop.y, r_ldrop.w - 31.0f, r_ldrop.h},
+                              10.1f, FontWeight::SemiBold, false, lfg);
         }
         draw_text_vcenter(c, s.lang_dropdown_open ? "▴" : "▾",
-                          Rect{r_ldrop.x + r_ldrop.w - 22.0f, r_ldrop.y, 16.0f, r_ldrop.h},
-                          10.5f, FontWeight::Bold, false, lfg, TextAlign::Center);
+                          Rect{r_ldrop.x + r_ldrop.w - 20.0f, r_ldrop.y, 15.0f, r_ldrop.h},
+                          10.2f, FontWeight::Bold, false, lfg, TextAlign::Center);
         add_hit(out_hits, r_ldrop, HitAction::ToggleLangDropdown);
+
+        // Right bottom card: Software Update status + manual Check / Update button
+        Rect card_upd{right_x, detail.y + 196.0f, right_w, 46.0f};
+        bool upd_avail = (s.update.available || s.update.check_state == UpdateCheckState::UpdateAvailable);
+        bool upd_checking = (s.update.check_state == UpdateCheckState::Checking);
+        draw_glass_card(c, card_upd, 13.0f, false, upd_avail);
+
+        std::string upd_btn_lbl = upd_checking
+                                      ? "..."
+                                      : (upd_avail ? std::string(tr_text(lang, "Update ↗", "Güncelle ↗"))
+                                                   : std::string(tr_text(lang, "Check", "Kontrol Et")));
+        float ubtn_w = std::max(84.0f, std::min(116.0f, c.measure_text_width(upd_btn_lbl, 10.0f, FontWeight::SemiBold, false) + 26.0f));
+        Rect r_ubtn{card_upd.x + card_upd.w - ubtn_w - 10.0f, card_upd.y + 9.0f, ubtn_w, 28.0f};
+        HitAction uact = upd_avail ? HitAction::OpenUpdateRelease : HitAction::CheckForUpdates;
+        bool uhov = (!upd_checking && s.hovered_action == uact);
+        Color ubg = upd_avail
+                        ? (uhov ? tp.hi : tp.pill_active_bg)
+                        : (uhov ? tp.card_hover : tp.input_bg);
+        Color ufg = upd_avail ? tp.pill_active_text : (upd_checking ? dim : white);
+        c.fill_rounded_rect(r_ubtn, 9.0f, 9.0f, 9.0f, 9.0f, ubg);
+        c.stroke_rounded_rect(r_ubtn, 9.0f, 9.0f, 9.0f, 9.0f,
+                              upd_avail ? ubg : (uhov ? tp.border_strong : border), 1.0f);
+        draw_text_vcenter(c, upd_btn_lbl, r_ubtn.inset(4.0f, 0.0f),
+                          10.0f, FontWeight::SemiBold, false, ufg, TextAlign::Center);
+        if (!upd_checking) {
+            add_hit(out_hits, r_ubtn, uact);
+        }
+
+        float utx = card_upd.x + 12.0f;
+        float utw = std::max(40.0f, r_ubtn.x - utx - 8.0f);
+        std::string upd_title = std::string(tr_text(lang, "Updates", "Güncelleme")) + " · v" + kAppVersion;
+        draw_text_vcenter(c, upd_title, Rect{utx, card_upd.y + 7.0f, utw, 15.0f},
+                          10.3f, FontWeight::Medium, false, white);
+
+        std::string upd_sub;
+        Color upd_sub_col = muted;
+        switch (s.update.check_state) {
+            case UpdateCheckState::Checking:
+                upd_sub = tr_text(lang, "Checking...", "Kontrol ediliyor...");
+                upd_sub_col = tp.mid;
+                break;
+            case UpdateCheckState::UpToDate:
+                upd_sub = tr_text(lang, "Up to date", "En güncel sürümde");
+                upd_sub_col = tp.hi;
+                break;
+            case UpdateCheckState::UpdateAvailable:
+                upd_sub = std::string(tr_text(lang, "New", "Yeni")) + ": " +
+                          (s.update.version_tag.empty() ? "GitHub" : s.update.version_tag);
+                upd_sub_col = white;
+                break;
+            case UpdateCheckState::Offline:
+                upd_sub = tr_text(lang, "No connection", "Bağlantı yok");
+                upd_sub_col = dim;
+                break;
+            case UpdateCheckState::Error:
+                upd_sub = tr_text(lang, "Check failed", "Kontrol edilemedi");
+                upd_sub_col = dim;
+                break;
+            default:
+                upd_sub = tr_text(lang, "Auto-check on", "Otomatik kontrol açık");
+                upd_sub_col = dim;
+                break;
+        }
+        draw_text_vcenter(c, upd_sub, Rect{utx, card_upd.y + 23.0f, utw, 15.0f},
+                          9.3f, FontWeight::Regular, false, upd_sub_col);
 
         // Floating 13-language frosted glass popover when expanded
         if (s.lang_dropdown_open) {
@@ -2341,19 +2403,20 @@ void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<H
         draw_text_vcenter(c, tr_text(lang, "Click any row to change", "Değiştirmek için tıklayın"),
                           Rect{detail.x + detail.w - 220.0f, detail.y, 216.0f, 16.0f},
                           9.6f, FontWeight::Regular, false, dim, TextAlign::Right);
-        Rect card_sc{detail.x, detail.y + 20.0f, detail.w, 232.0f};
+        Rect card_sc{detail.x, detail.y + 20.0f, detail.w, 238.0f};
         draw_glass_card(c, card_sc, 13.0f, false, false);
 
         struct Sc { const char* en; const char* tr; int id; };
-        Sc sc[5] = {
+        Sc sc[kHotkeyCount] = {
+            {"Open Spotlight Search", "Spotlight Aramasını Aç", 6},
             {"Expand / Collapse", "Aç / Kapat", 1},
             {"Start / Pause Timer", "Sayacı Başlat / Durdur", 2},
             {"Start / Pause Watch", "Kronometre Başlat / Durdur", 3},
             {"Ask Piko (Screen)", "Ekranı Piko'ya Sor", 4},
             {"Hide / Show Island", "Gizle / Göster", 5},
         };
-        const float row_h = card_sc.h / 5.0f;
-        for (int i = 0; i < 5; ++i) {
+        const float row_h = card_sc.h / static_cast<float>(kHotkeyCount);
+        for (int i = 0; i < kHotkeyCount; ++i) {
             float ry = card_sc.y + static_cast<float>(i) * row_h;
             Rect r_row{card_sc.x + 4.0f, ry + 2.0f, card_sc.w - 8.0f, row_h - 4.0f};
             bool rec = (s.recording_hotkey_id == sc[i].id);
@@ -2376,19 +2439,19 @@ void draw_tab_settings(Canvas& c, const AppState& s, Rect content, std::vector<H
             }
             draw_text_vcenter(c, tr_text(lang, sc[i].en, sc[i].tr),
                               Rect{card_sc.x + 36.0f, ry, card_sc.w - 230.0f, row_h},
-                              11.2f, FontWeight::Medium, false, white);
+                              10.9f, FontWeight::Medium, false, white);
 
             std::string key_str = rec
                                       ? tr_text(lang, "Press keys... (Esc)", "Tuşlara basın... (Esc)")
-                                      : format_hotkey_binding(s.settings.hotkeys[i], sc[i].id, s.is_macos);
-            float kw = std::max(126.0f, c.measure_text_width(key_str, 10.2f, FontWeight::SemiBold, !rec) + 24.0f);
-            Rect r_kbd{card_sc.x + card_sc.w - kw - 14.0f, ry + (row_h - 25.0f) * 0.5f, kw, 25.0f};
+                                      : format_hotkey_binding(s.settings.hotkeys[sc[i].id - 1], sc[i].id, s.is_macos);
+            float kw = std::max(122.0f, c.measure_text_width(key_str, 10.0f, FontWeight::SemiBold, !rec) + 22.0f);
+            Rect r_kbd{card_sc.x + card_sc.w - kw - 14.0f, ry + (row_h - 23.0f) * 0.5f, kw, 23.0f};
             c.fill_rounded_rect(r_kbd, 7.5f, 7.5f, 7.5f, 7.5f,
                                 rec ? Color::rgba(10, 132, 255, 0.28f) : (hov ? tp.card_hover : tp.input_bg));
             c.stroke_rounded_rect(r_kbd, 7.5f, 7.5f, 7.5f, 7.5f,
                                   rec ? Color::rgba(10, 132, 255, 0.95f) : (hov ? tp.border_strong : border),
                                   rec ? 1.35f : 1.0f);
-            draw_text_vcenter(c, key_str, r_kbd, 10.0f, FontWeight::SemiBold, !rec, white, TextAlign::Center);
+            draw_text_vcenter(c, key_str, r_kbd, 9.8f, FontWeight::SemiBold, !rec, white, TextAlign::Center);
             add_hit(out_hits, r_row, HitAction::StartRecordHotkey, sc[i].id);
         }
 

@@ -134,10 +134,27 @@ struct AppState {
     ExpandedTab hover_target_tab = ExpandedTab::Home;
     bool hovering_split_music = false;
 
-    int recording_hotkey_id = 0; // 0 = idle, 1..5 = recording HotkeyId
+    int recording_hotkey_id = 0; // 0 = idle, 1..6 = recording HotkeyId
     bool confirm_hotkey_open = false;
     int confirm_hotkey_id = 0;
     HotkeyBinding confirm_hotkey_binding{};
+
+    // Spotlight / Piko Run state (in-memory only, zero telemetry)
+    std::string spotlight_query;
+    SpotlightScope spotlight_scope = SpotlightScope::All;
+    std::vector<SpotlightResult> spotlight_results;
+    int spotlight_selected_idx = 0;
+    float spotlight_scroll_y = 0.0f;
+    float spotlight_visual_scroll_y = 0.0f;
+    float spotlight_max_scroll_y = 0.0f;
+    bool spotlight_indexing = false;
+    IslandMode pre_spotlight_mode = IslandMode::Idle;
+    SpotlightPhase spotlight_phase = SpotlightPhase::None;
+    float spotlight_phase_t = 0.0f;
+    float spotlight_panel_fade = 1.0f;
+    Spring spotlight_bubble_spring;
+    Spring spotlight_circle_springs[4];
+    Spring top_bubble_spring;
 
     // Animation state
     Spring width_spring;
@@ -160,8 +177,8 @@ struct AppState {
     bool eyes_closed = false;
     float glow_green_mix = 0.0f; // 0 = accent, 1 = emerald green
 
-    // Hotkey registration status (indexed by HotkeyId 1..5)
-    bool hotkey_bound[6] = {false, true, true, true, true, true};
+    // Hotkey registration status (indexed by HotkeyId 1..6)
+    bool hotkey_bound[kHotkeyCount + 1] = {false, true, true, true, true, true, true};
 };
 
 class AppController {
@@ -206,13 +223,15 @@ public:
     void on_media_update(const MediaInfo& info);
 
     void toggle_expand(bool from_keyboard = false);
+    void toggle_spotlight();
     void toggle_hidden();
     void open_settings();
     void refresh_weather();
     void refresh_gmail();
     void refresh_apps();
     void refresh_media(bool request_permission);
-    void check_for_updates();
+    void refresh_spotlight_index(bool force = false);
+    void check_for_updates(bool manual = false);
 
     AppState snapshot();
 
@@ -265,6 +284,12 @@ private:
     uint64_t next_artwork_id_ = 1;
     std::string last_enrich_key_;
     FileShareServer file_share_;
+    std::vector<SpotlightFileEntry> spotlight_files_;
+    std::vector<std::string> spotlight_roots_;
+    int64_t last_spotlight_scan_epoch_ = 0;
+    bool spotlight_scan_inflight_ = false;
+    void rebuild_spotlight_results_locked();
+    void execute_spotlight_index(int index, bool force_reveal);
     void recalc_targets_locked();
     void load_tray_file_locked(const std::string& path);
     bool start_tray_qr_server_locked();
@@ -279,6 +304,8 @@ private:
     void sync_window_bounds(const AppState& snap);
     void trigger_banner_locked(const std::string& msg, double ttl = 3.0);
     void set_mode_locked(IslandMode m);
+    void enter_spotlight_mode_locked();
+    void begin_spotlight_close_locked();
     void push_clip_locked(const std::string& text);
     void handle_hit_action(const HitRegion& hit);
     void flush_settings_if_dirty();
@@ -320,6 +347,7 @@ void compute_target_geometry(const AppState& s, float& out_w, float& out_h, floa
 bool idle_music_active(const AppState& s);
 bool idle_split_music_active(const AppState& s);
 bool hw_island_active(const AppState& s);
+bool spotlight_btn_active(const AppState& s);
 float compute_hw_pill_width(const AppState& s);
 HotkeyBinding effective_hotkey_binding(const Settings& s, int hotkey_id_1based, bool is_macos);
 std::string format_hotkey_binding(const HotkeyBinding& hk, int hotkey_id_1based, bool is_macos);

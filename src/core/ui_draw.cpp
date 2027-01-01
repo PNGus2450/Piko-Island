@@ -47,10 +47,14 @@ void draw_black_glass_shell(
                             glow_col.with_alpha(glow_alpha * 0.16f));
     }
 
-    // Translucent liquid-glass base (clearer frosted glass when compact)
+    // Translucent liquid-glass base (clearer frosted glass when compact; deeper frost on macOS compact)
     bool is_compact_shell = (pill.h <= 46.0f);
-    Color s_top = is_compact_shell ? tp.compact_top : tp.shell_top;
-    Color s_bot = is_compact_shell ? tp.compact_bot : tp.shell_bot;
+    Color s_top = is_compact_shell
+                      ? (active_is_macos_tls() ? Color::rgba(20, 20, 25, 0.40f) : tp.compact_top)
+                      : tp.shell_top;
+    Color s_bot = is_compact_shell
+                      ? (active_is_macos_tls() ? Color::rgba(10, 10, 14, 0.52f) : tp.compact_bot)
+                      : tp.shell_bot;
     c.fill_rounded_rect_linear_gradient(
         pill, tl, tr, br, bl,
         {pill.x, pill.y}, {pill.x, pill.y + pill.h},
@@ -1403,7 +1407,9 @@ ShellVisuals compute_shell_visuals(
     v.shadow_pad = shadow_pad;
     v.top_off = (s.mode == IslandMode::Tucked)
                     ? 0.0f
-                    : top_offset_px_for_settings(s.settings);
+                    : (s.mode == IslandMode::Spotlight
+                           ? std::max(60.0f, std::round(((s.screen_h > 320.0f) ? s.screen_h : 1280.0f) * 0.21f))
+                           : top_offset_px_for_settings(s.settings));
 
     float w = std::max(60.0f, s.width_spring.value);
     float h = std::max(6.0f, s.height_spring.value);
@@ -1437,35 +1443,175 @@ ShellVisuals compute_shell_visuals(
     v.split_bubble_d = h;
     bool want_music_bub = (s.mode == IslandMode::Idle && idle_split_music_active(s));
     bool want_hw_pill = (s.mode == IslandMode::Idle && hw_island_active(s));
+    bool want_spot_btn = (s.mode == IslandMode::Idle && spotlight_btn_active(s));
     float want_hw_w = want_hw_pill ? compute_hw_pill_width(s) : 0.0f;
     float extra_w = (want_music_bub ? (v.split_gap + h) : 0.0f) +
-                    (want_hw_pill ? (v.split_gap + want_hw_w) : 0.0f);
+                    (want_hw_pill ? (v.split_gap + want_hw_w) : 0.0f) +
+                    (want_spot_btn ? (v.split_gap + h) : 0.0f);
     // Only split into detached side islands once collapsed close to compact pill height (prevents giant twin boxes during collapse)
     bool near_compact = (h <= v.idle_h + 10.0f && w <= v.idle_w + 32.0f);
     bool fit_detached = near_compact && (w >= extra_w + 46.0f);
     v.split_music_bubble = want_music_bub && fit_detached;
     v.hw_pill_visible = want_hw_pill && fit_detached;
+    v.spot_btn_visible = want_spot_btn && fit_detached;
+    v.spot_btn_d = h;
     v.hw_pill_w = v.hw_pill_visible ? want_hw_w : 0.0f;
     float used_extra = (v.split_music_bubble ? (v.split_gap + h) : 0.0f) +
-                       (v.hw_pill_visible ? (v.split_gap + v.hw_pill_w) : 0.0f);
+                       (v.hw_pill_visible ? (v.split_gap + v.hw_pill_w) : 0.0f) +
+                       (v.spot_btn_visible ? (v.split_gap + h) : 0.0f);
     v.split_main_w = std::max(40.0f, w - used_extra);
     if (v.hw_pill_visible && s.settings.hw_on_left) {
         v.hw_pill_x = 0.0f;
         v.split_main_x = v.hw_pill_w + v.split_gap;
         v.split_music_x = v.split_main_x + v.split_main_w + v.split_gap;
+        v.spot_btn_x = v.split_music_bubble ? (v.split_music_x + v.split_bubble_d + v.split_gap)
+                                            : (v.split_main_x + v.split_main_w + v.split_gap);
     } else {
         v.split_main_x = 0.0f;
         v.split_music_x = v.split_main_w + v.split_gap;
         v.hw_pill_x = v.split_music_bubble ? (v.split_music_x + v.split_bubble_d + v.split_gap)
                                            : (v.split_main_w + v.split_gap);
+        float right_cursor = v.split_main_x + v.split_main_w;
+        if (v.split_music_bubble) right_cursor = v.split_music_x + v.split_bubble_d;
+        if (v.hw_pill_visible) right_cursor = v.hw_pill_x + v.hw_pill_w;
+        v.spot_btn_x = right_cursor + v.split_gap;
+    }
+
+    bool spot_compact = (s.mode == IslandMode::Spotlight &&
+                         s.spotlight_query.empty() &&
+                         s.spotlight_scope == SpotlightScope::All &&
+                         h <= 66.0f);
+    v.spotlight_compact_circles = spot_compact;
+    v.spotlight_bar_w = 440.0f;
+    v.spotlight_circle_d = 52.0f;
+    v.spotlight_circle_gap = 8.0f;
+    v.spotlight_bar_gap = 10.0f;
+
+    v.window_alpha = 1.0f;
+    v.window_scale_x = 1.0f;
+    v.window_scale_y = 1.0f;
+    v.window_y_nudge = 0.0f;
+    v.spotlight_panel_fade = s.spotlight_panel_fade;
+
+    auto fill_resting_spotlight_bubbles = [&](float pill_p, const float circ_p[4],
+                                              float pill_alpha, const float circ_alpha[4],
+                                              float pill_y_off, const float circ_y_off[4]) {
+        const float bw = v.spotlight_bar_w;
+        const float cd = v.spotlight_circle_d;
+        const float bg = v.spotlight_bar_gap;
+        const float cg = v.spotlight_circle_gap;
+        const float total_w = bw + bg + 4.0f * cd + 3.0f * cg;
+        const float left0 = -total_w * 0.5f;
+
+        // Bubble 0: Main search capsule
+        float sx0 = 0.74f + 0.26f * pill_p;
+        float sy0 = 0.68f + 0.32f * pill_p;
+        float rx0 = left0 + bw * 0.5f;
+        float ry0 = cd * 0.5f;
+        float aw0 = std::max(44.0f, bw * sx0);
+        float ah0 = std::max(16.0f, cd * sy0);
+        v.spotlight_bubbles[0].dx = rx0 - aw0 * 0.5f;
+        v.spotlight_bubbles[0].dy = ry0 - ah0 * 0.5f + pill_y_off;
+        v.spotlight_bubbles[0].w = aw0;
+        v.spotlight_bubbles[0].h = ah0;
+        v.spotlight_bubbles[0].r = ah0 * 0.5f;
+        v.spotlight_bubbles[0].alpha = std::max(0.0f, std::min(1.0f, pill_alpha));
+        v.spotlight_bubbles[0].visible = (v.spotlight_bubbles[0].alpha > 0.01f);
+
+        // Bubbles 1..4: 4 detached circular scope buttons sliding out like liquid droplets
+        float pill_right = left0 + bw;
+        for (int i = 0; i < 4; ++i) {
+            float ci = circ_p[i];
+            float rest_cx = pill_right + bg + (static_cast<float>(i) + 0.5f) * cd + static_cast<float>(i) * cg;
+            float start_cx = pill_right - 10.0f + static_cast<float>(i) * 16.0f;
+            float cx = start_cx + (rest_cx - start_cx) * ci;
+            float d = std::max(12.0f, cd * (0.34f + 0.66f * ci));
+            v.spotlight_bubbles[1 + i].dx = cx - d * 0.5f;
+            v.spotlight_bubbles[1 + i].dy = (cd - d) * 0.5f + circ_y_off[i];
+            v.spotlight_bubbles[1 + i].w = d;
+            v.spotlight_bubbles[1 + i].h = d;
+            v.spotlight_bubbles[1 + i].r = d * 0.5f;
+            v.spotlight_bubbles[1 + i].alpha = std::max(0.0f, std::min(1.0f, circ_alpha[i]));
+            v.spotlight_bubbles[1 + i].visible = (v.spotlight_bubbles[1 + i].alpha > 0.01f);
+        }
+    };
+
+    if (s.spotlight_phase == SpotlightPhase::TopRetracting && s.mode != IslandMode::Spotlight) {
+        float u = std::max(0.0f, std::min(1.0f, s.spotlight_phase_t / 0.13f));
+        float e = u * u * (3.0f - 2.0f * u);
+        float q = u * u;
+        v.window_scale_x = 1.0f - 0.44f * e;
+        v.window_scale_y = 1.0f - 0.54f * e;
+        v.window_y_nudge = -22.0f * q;
+        float fu = std::max(0.0f, std::min(1.0f, (u - 0.10f) / 0.85f));
+        v.window_alpha = 1.0f - fu * fu * (3.0f - 2.0f * fu);
+    } else if (s.spotlight_phase == SpotlightPhase::TopReemerging && s.mode != IslandMode::Spotlight) {
+        float p = std::max(0.0f, s.top_bubble_spring.value);
+        float p_cl = std::min(1.0f, p);
+        v.window_scale_x = 0.56f + 0.44f * p;
+        v.window_scale_y = 0.52f + 0.48f * p;
+        v.window_y_nudge = -18.0f * (1.0f - p_cl) + 2.5f * std::max(0.0f, p - 1.0f);
+        v.window_alpha = std::max(0.0f, std::min(1.0f, p / 0.42f));
+    } else if (s.mode == IslandMode::Spotlight) {
+        if (s.spotlight_phase == SpotlightPhase::SpotlightClosing) {
+            float u = std::max(0.0f, std::min(1.0f, s.spotlight_phase_t / 0.13f));
+            float e = u * u * (3.0f - 2.0f * u);
+            float q = u * u;
+            if (spot_compact) {
+                float p0 = std::max(0.0f, 1.0f - e * 0.78f);
+                float a0 = 1.0f - e;
+                float cp[4], ca[4], cy[4];
+                for (int i = 0; i < 4; ++i) {
+                    float cu = std::max(0.0f, 1.0f - u * (1.35f + static_cast<float>(3 - i) * 0.12f));
+                    float ce = cu * cu * (3.0f - 2.0f * cu);
+                    cp[i] = ce;
+                    ca[i] = ce;
+                    cy[i] = 10.0f * (1.0f - ce);
+                }
+                fill_resting_spotlight_bubbles(p0, cp, a0, ca, 12.0f * q, cy);
+                v.window_alpha = 1.0f;
+            } else {
+                v.window_scale_x = 1.0f - 0.14f * e;
+                v.window_scale_y = 1.0f - 0.14f * e;
+                v.window_y_nudge = 14.0f * q;
+                v.window_alpha = 1.0f - e;
+            }
+        } else {
+            float p = std::max(0.0f, s.spotlight_bubble_spring.value);
+            float p_cl = std::min(1.0f, p);
+            if (spot_compact) {
+                float cp[4], ca[4], cy[4];
+                for (int i = 0; i < 4; ++i) {
+                    float ci = std::max(0.0f, s.spotlight_circle_springs[i].value);
+                    float ci_cl = std::min(1.0f, ci);
+                    cp[i] = ci;
+                    ca[i] = std::max(0.0f, std::min(1.0f, ci / 0.40f));
+                    cy[i] = (1.0f - ci_cl) * 14.0f;
+                }
+                fill_resting_spotlight_bubbles(p, cp, std::max(0.0f, std::min(1.0f, p / 0.42f)),
+                                               ca, (1.0f - p_cl) * 18.0f, cy);
+                v.window_alpha = 1.0f;
+            } else {
+                v.window_scale_x = 0.88f + 0.12f * p;
+                v.window_scale_y = 0.88f + 0.12f * p;
+                v.window_y_nudge = (1.0f - p_cl) * 16.0f;
+                v.window_alpha = std::max(0.0f, std::min(1.0f, p / 0.40f));
+            }
+        }
     }
 
     v.use_gpu_shell = (s.mode != IslandMode::Hidden && s.mode != IslandMode::Tucked &&
-                       s.mode != IslandMode::QuickMenu && !v.split_music_bubble && !v.hw_pill_visible);
+                       s.mode != IslandMode::QuickMenu && !v.split_music_bubble &&
+                       !v.hw_pill_visible && !v.spot_btn_visible && !v.spotlight_compact_circles);
 
     ui::ThemePalette tp = ui::resolve_glass_palette();
-    v.shell_top = tp.shell_top;
-    v.shell_bot = tp.shell_bot;
+    if (s.is_macos && s.mode == IslandMode::Idle) {
+        v.shell_top = Color::rgba(20, 20, 25, 0.46f);
+        v.shell_bot = Color::rgba(10, 10, 14, 0.58f);
+    } else {
+        v.shell_top = tp.shell_top;
+        v.shell_bot = tp.shell_bot;
+    }
     v.shadow_opacity = tp.shadow_opacity;
 
     Color white_rim = tp.shell_rim_hi;
@@ -1520,6 +1666,9 @@ ShellVisuals compute_shell_visuals(
         v.eye_fade = 0.0f;
     } else if (s.mode == IslandMode::MailAlert || s.mode == IslandMode::UpdateAlert) {
         v.content_fade = std::max(0.0f, std::min(1.0f, (w - 170.0f) / 150.0f));
+        v.eye_fade = 0.0f;
+    } else if (s.mode == IslandMode::Spotlight) {
+        v.content_fade = 1.0f;
         v.eye_fade = 0.0f;
     } else if (s.mode == IslandMode::Idle) {
         v.content_fade = 0.0f;
@@ -1657,7 +1806,7 @@ void draw_island_expanded_content(
         ui::draw_bottom_dock(c, s, logical, target_pill.x, sc, hits_ptr, &local_metrics);
 
         // macOS-style Shortcut Confirmation Modal overlay (matches user reference Image 3)
-        if (s.confirm_hotkey_open && s.confirm_hotkey_id >= 1 && s.confirm_hotkey_id <= 5) {
+        if (s.confirm_hotkey_open && s.confirm_hotkey_id >= 1 && s.confirm_hotkey_id <= kHotkeyCount) {
             if (hits_ptr) hits_ptr->clear();
             ui::ThemePalette tp = ui::resolve_glass_palette();
             Language lang = s.settings.language;
@@ -1679,11 +1828,11 @@ void draw_island_expanded_content(
             ui::draw_text_vcenter(c, "!", Rect{ic.x + 9.0f, ic.y + 5.5f, 12.0f, 15.0f},
                                   10.5f, FontWeight::Bold, false, Color::rgba(16, 16, 18), TextAlign::Center);
 
-            static constexpr const char* kHkEn[5] = {
-                "Expand / Collapse", "Start / Pause Timer", "Start / Pause Watch", "Ask Piko (Screen)", "Hide / Show Island"
+            static constexpr const char* kHkEn[kHotkeyCount] = {
+                "Expand / Collapse", "Start / Pause Timer", "Start / Pause Watch", "Ask Piko (Screen)", "Hide / Show Island", "Open Spotlight Search"
             };
-            static constexpr const char* kHkTr[5] = {
-                "Aç / Kapat", "Sayacı Başlat / Durdur", "Kronometre Başlat / Durdur", "Ekranı Piko'ya Sor", "Gizle / Göster"
+            static constexpr const char* kHkTr[kHotkeyCount] = {
+                "Aç / Kapat", "Sayacı Başlat / Durdur", "Kronometre Başlat / Durdur", "Ekranı Piko'ya Sor", "Gizle / Göster", "Spotlight Aramasını Aç"
             };
             int hidx = s.confirm_hotkey_id - 1;
             std::string act_lbl = ui::tr_text(lang, kHkEn[hidx], kHkTr[hidx]);
@@ -2055,6 +2204,341 @@ void draw_island_update_alert_content(
     ui::add_hit(out_hits, r_close.inset(-3.0f, -3.0f), HitAction::DismissUpdateAlert);
 }
 
+static void draw_spotlight_search_icon(Canvas& c, Point center, float sz, Color col) {
+    float r = sz * 0.34f;
+    float sw = std::max(1.55f, sz * 0.12f);
+    Point cc{center.x - sz * 0.09f, center.y - sz * 0.09f};
+    c.stroke_circle(cc, r, col, sw);
+    float d = r * 0.72f;
+    c.draw_line({cc.x + d, cc.y + d}, {center.x + sz * 0.42f, center.y + sz * 0.42f}, col, sw * 1.15f);
+}
+
+static void draw_spotlight_scope_glyph(Canvas& c, int scope_idx, Point center, float sz, Color col) {
+    float r = sz * 0.42f;
+    switch (scope_idx) {
+        case 1: { // Apps: clean App-Store inspired geometric A-frame
+            Point top{center.x, center.y - r * 0.88f};
+            Point bl{center.x - r * 0.78f, center.y + r * 0.78f};
+            Point br{center.x + r * 0.78f, center.y + r * 0.78f};
+            c.draw_line(top, bl, col, 1.65f);
+            c.draw_line(top, br, col, 1.65f);
+            c.draw_line({center.x - r * 0.90f, center.y + r * 0.32f},
+                        {center.x + r * 0.90f, center.y + r * 0.32f}, col, 1.65f);
+            break;
+        }
+        case 2: { // Files & Folders: crisp rounded folder outline
+            Rect body{center.x - r * 0.92f, center.y - r * 0.42f, r * 1.84f, r * 1.24f};
+            Rect tab{center.x - r * 0.92f, center.y - r * 0.74f, r * 0.84f, r * 0.42f};
+            c.stroke_rounded_rect(tab, 2.0f, 2.0f, 0.5f, 0.5f, col, 1.45f);
+            c.stroke_rounded_rect(body, 2.5f, 2.5f, 2.8f, 2.8f, col, 1.55f);
+            break;
+        }
+        case 3: { // Actions: crisp stacked diamond layers (matches Photo 1 circle #3)
+            auto draw_diamond = [&](float cy, float rx, float ry) {
+                Point p0{center.x, cy - ry};
+                Point p1{center.x + rx, cy};
+                Point p2{center.x, cy + ry};
+                Point p3{center.x - rx, cy};
+                c.draw_line(p0, p1, col, 1.5f);
+                c.draw_line(p1, p2, col, 1.5f);
+                c.draw_line(p2, p3, col, 1.5f);
+                c.draw_line(p3, p0, col, 1.5f);
+            };
+            draw_diamond(center.y - r * 0.28f, r * 0.88f, r * 0.48f);
+            c.draw_line({center.x - r * 0.82f, center.y + r * 0.26f}, {center.x, center.y + r * 0.74f}, col, 1.5f);
+            c.draw_line({center.x, center.y + r * 0.74f}, {center.x + r * 0.82f, center.y + r * 0.26f}, col, 1.5f);
+            break;
+        }
+        default: { // Clipboard: dual overlapping pages (matches Photo 1 circle #4)
+            Rect back{center.x - r * 0.78f, center.y - r * 0.82f, r * 1.10f, r * 1.38f};
+            Rect front{center.x - r * 0.26f, center.y - r * 0.46f, r * 1.10f, r * 1.38f};
+            c.stroke_rounded_rect(back, 2.2f, 2.2f, 2.2f, 2.2f, col.with_alpha(0.65f), 1.35f);
+            c.stroke_rounded_rect(front, 2.2f, 2.2f, 2.2f, 2.2f, col, 1.5f);
+            c.draw_line({front.x + r * 0.24f, front.y + r * 0.46f}, {front.x + front.w - r * 0.24f, front.y + r * 0.46f}, col, 1.15f);
+            c.draw_line({front.x + r * 0.24f, front.y + r * 0.82f}, {front.x + front.w - r * 0.34f, front.y + r * 0.82f}, col, 1.15f);
+            break;
+        }
+    }
+}
+
+static void draw_spotlight_item_badge(
+    Canvas& c,
+    const SpotlightResult& r,
+    Rect box,
+    bool selected,
+    const ui::ThemePalette& tp) {
+    Point cc{box.x + box.w * 0.5f, box.y + box.h * 0.5f};
+    Color bg = selected ? tp.pill_active_bg.with_alpha(0.22f) : tp.pill_bg;
+    Color rim = selected ? tp.border_strong : tp.border;
+    c.fill_rounded_rect(box, 9.0f, 9.0f, 9.0f, 9.0f, bg);
+    c.stroke_rounded_rect(box, 9.0f, 9.0f, 9.0f, 9.0f, rim, 0.95f);
+
+    Color fg = selected ? tp.hi : tp.text;
+    switch (r.kind) {
+        case SpotlightItemKind::App: {
+            if (r.title.find("Piko") != std::string::npos || r.title.find("piko") != std::string::npos) {
+                Rect face{cc.x - 9.0f, cc.y - 6.0f, 18.0f, 12.0f};
+                c.fill_rounded_rect(face, 6.0f, 6.0f, 6.0f, 6.0f, Color::rgba(14, 15, 18, 0.92f));
+                c.stroke_rounded_rect(face, 6.0f, 6.0f, 6.0f, 6.0f, fg, 1.0f);
+                c.fill_circle({cc.x - 3.2f, cc.y}, 1.7f, fg);
+                c.fill_circle({cc.x + 3.2f, cc.y}, 1.7f, fg);
+            } else {
+                draw_spotlight_scope_glyph(c, 1, cc, box.w * 0.56f, fg);
+            }
+            break;
+        }
+        case SpotlightItemKind::Folder: {
+            draw_spotlight_scope_glyph(c, 2, cc, box.w * 0.58f, fg);
+            break;
+        }
+        case SpotlightItemKind::File: {
+            Rect doc{cc.x - 7.5f, cc.y - 9.5f, 15.0f, 19.0f};
+            c.stroke_rounded_rect(doc, 2.4f, 2.4f, 2.4f, 2.4f, fg, 1.35f);
+            if (!r.ext_upper.empty() && r.ext_upper.size() <= 4) {
+                ui::draw_text_vcenter(c, r.ext_upper, Rect{box.x + 2.0f, cc.y - 5.0f, box.w - 4.0f, 12.0f},
+                                      6.8f, FontWeight::Bold, true, fg, TextAlign::Center);
+            } else {
+                c.draw_line({doc.x + 3.2f, doc.y + 7.0f}, {doc.x + doc.w - 3.2f, doc.y + 7.0f}, fg, 1.15f);
+                c.draw_line({doc.x + 3.2f, doc.y + 11.0f}, {doc.x + doc.w - 4.5f, doc.y + 11.0f}, fg, 1.15f);
+            }
+            break;
+        }
+        case SpotlightItemKind::Calculator: {
+            ui::draw_text_vcenter(c, "=", box, 17.0f, FontWeight::Bold, true, fg, TextAlign::Center);
+            break;
+        }
+        case SpotlightItemKind::Action: {
+            draw_spotlight_scope_glyph(c, 3, cc, box.w * 0.56f, fg);
+            break;
+        }
+        case SpotlightItemKind::Clipboard: {
+            draw_spotlight_scope_glyph(c, 4, cc, box.w * 0.56f, fg);
+            break;
+        }
+        case SpotlightItemKind::WebSearch: {
+            float gr = box.w * 0.25f;
+            c.stroke_circle(cc, gr, fg, 1.35f);
+            c.draw_line({cc.x - gr, cc.y}, {cc.x + gr, cc.y}, fg, 1.05f);
+            c.draw_line({cc.x, cc.y - gr}, {cc.x, cc.y + gr}, fg, 1.05f);
+            break;
+        }
+        case SpotlightItemKind::AskPikoAi: {
+            float sr = box.w * 0.27f;
+            c.draw_line({cc.x, cc.y - sr}, {cc.x, cc.y + sr}, fg, 1.55f);
+            c.draw_line({cc.x - sr, cc.y}, {cc.x + sr, cc.y}, fg, 1.55f);
+            c.fill_circle(cc, 2.5f, fg);
+            break;
+        }
+    }
+}
+
+void draw_island_spotlight_content(
+    Canvas& c,
+    const AppState& s,
+    Rect panel,
+    std::vector<HitRegion>* out_hits,
+    DrawMetrics* out_metrics) {
+    if (out_metrics) out_metrics->spotlight_max_scroll = 0.0f;
+    ui::ScopedGlassTheme theme_guard(s.settings.glass_theme);
+    ui::ThemePalette tp = ui::resolve_glass_palette();
+    Language lang = s.settings.language;
+    Color white = tp.text;
+    Color muted = tp.muted;
+    Color dim = tp.dim;
+
+    // 1. Top Search Input Row (matches Photo 2 top search bar)
+    const float header_h = 56.0f;
+    draw_spotlight_search_icon(c, {panel.x + 28.0f, panel.y + header_h * 0.5f}, 19.0f, white);
+
+    // Top-right preview badge (matches Photo 2 right Piko/result icon) + clear '×' button
+    Rect top_badge{panel.x + panel.w - 46.0f, panel.y + 13.0f, 30.0f, 30.0f};
+    if (!s.spotlight_results.empty()) {
+        int sel = std::max(0, std::min(static_cast<int>(s.spotlight_results.size()) - 1, s.spotlight_selected_idx));
+        draw_spotlight_item_badge(c, s.spotlight_results[static_cast<size_t>(sel)], top_badge, true, tp);
+    } else {
+        c.fill_rounded_rect(top_badge, 8.5f, 8.5f, 8.5f, 8.5f, tp.pill_bg);
+        c.stroke_rounded_rect(top_badge, 8.5f, 8.5f, 8.5f, 8.5f, tp.border, 0.9f);
+        draw_spotlight_search_icon(c, {top_badge.x + 15.0f, top_badge.y + 15.0f}, 13.0f, muted);
+    }
+
+    float right_limit = top_badge.x - 10.0f;
+    if (!s.spotlight_query.empty()) {
+        Rect r_clr{top_badge.x - 30.0f, panel.y + 18.0f, 20.0f, 20.0f};
+        bool chov = (s.hovered_action == HitAction::SpotlightClearQuery);
+        Point cc{r_clr.x + 10.0f, r_clr.y + 10.0f};
+        c.fill_circle(cc, 10.0f, chov ? tp.card_hover : tp.input_bg);
+        c.stroke_circle(cc, 10.0f, chov ? tp.border_strong : tp.border, 0.9f);
+        Color xc = chov ? white : muted;
+        c.draw_line({cc.x - 3.2f, cc.y - 3.2f}, {cc.x + 3.2f, cc.y + 3.2f}, xc, 1.4f);
+        c.draw_line({cc.x + 3.2f, cc.y - 3.2f}, {cc.x - 3.2f, cc.y + 3.2f}, xc, 1.4f);
+        ui::add_hit(out_hits, r_clr.inset(-3.0f, -3.0f), HitAction::SpotlightClearQuery);
+        right_limit = r_clr.x - 8.0f;
+    }
+
+    float qx = panel.x + 52.0f;
+    float qmax_w = std::max(80.0f, right_limit - qx);
+    if (s.spotlight_query.empty()) {
+        if (s.caret_visible) {
+            c.fill_rounded_rect(Rect{qx, panel.y + 16.5f, 2.0f, 23.0f}, 1.0f, 1.0f, 1.0f, 1.0f, white);
+        }
+        ui::draw_text_vcenter(c, ui::tr_text(lang, "Spotlight Search", "Spotlight Araması"),
+                              Rect{qx + 5.0f, panel.y, qmax_w - 5.0f, header_h},
+                              18.0f, FontWeight::Medium, false, muted);
+    } else {
+        float qw = c.measure_text_width(s.spotlight_query, 18.5f, FontWeight::SemiBold, false);
+        float draw_w = std::min(qw + 4.0f, qmax_w);
+        if (s.text_select_all) {
+            c.fill_rounded_rect(Rect{qx - 3.0f, panel.y + 14.0f, draw_w + 6.0f, 28.0f},
+                                6.0f, 6.0f, 6.0f, 6.0f, tp.text.with_alpha(0.20f));
+        }
+        ui::draw_text_vcenter(c, s.spotlight_query, Rect{qx, panel.y, qmax_w, header_h},
+                              18.5f, FontWeight::SemiBold, false, white);
+        if (s.caret_visible && !s.text_select_all) {
+            float cx_bar = std::min(qx + qw + 2.0f, right_limit - 3.0f);
+            c.fill_rounded_rect(Rect{cx_bar, panel.y + 16.5f, 2.0f, 23.0f}, 1.0f, 1.0f, 1.0f, 1.0f, white);
+        }
+        // Inline ghost action chip right beside the typed query (matches "— Aç" in Photo 2!)
+        if (!s.spotlight_results.empty() && qw + 18.0f < qmax_w - 54.0f) {
+            int sel = std::max(0, std::min(static_cast<int>(s.spotlight_results.size()) - 1, s.spotlight_selected_idx));
+            const auto& top = s.spotlight_results[static_cast<size_t>(sel)];
+            std::string ghost = (top.kind == SpotlightItemKind::Calculator)
+                                    ? ("  " + top.title)
+                                    : ("— " + top.action_hint);
+            float gw = std::min(qmax_w - (qw + 16.0f), c.measure_text_width(ghost, 12.5f, FontWeight::Medium, false) + 18.0f);
+            if (gw >= 44.0f) {
+                Rect gr{qx + qw + 12.0f, panel.y + 15.0f, gw, 26.0f};
+                c.fill_rounded_rect(gr, 8.0f, 8.0f, 8.0f, 8.0f, tp.pill_bg);
+                ui::draw_text_vcenter(c, ghost, gr.inset(8.0f, 0.0f), 12.0f, FontWeight::Medium, false, muted);
+            }
+        }
+    }
+
+    c.draw_line({panel.x + 16.0f, panel.y + header_h}, {panel.x + panel.w - 16.0f, panel.y + header_h}, tp.border, 1.0f);
+
+    // 2. Category Filter Chips Row (matches Photo 2 horizontal pill row, smoothly fades/slides when opening)
+    float pf_u = std::max(0.0f, std::min(1.0f, s.spotlight_panel_fade));
+    float pf_inv = 1.0f - pf_u;
+    float pf_ease = 1.0f - pf_inv * pf_inv * pf_inv;
+    c.save();
+    if (pf_ease < 0.999f) {
+        c.set_alpha(pf_ease);
+        c.translate(0.0f, (1.0f - pf_ease) * 8.0f);
+    }
+    static constexpr const char* kChipEn[5] = {"All", "Applications", "Files", "Actions", "Clipboard"};
+    static constexpr const char* kChipTr[5] = {"Tümü", "Uygulamalar", "Dosyalar", "Eylemler", "Pano"};
+    float chip_x = panel.x + 16.0f;
+    float chip_y = panel.y + header_h + 8.0f;
+    float chip_h = 26.0f;
+    for (int i = 0; i < 5; ++i) {
+        std::string lbl = ui::tr_text(lang, kChipEn[i], kChipTr[i]);
+        bool active = (static_cast<int>(s.spotlight_scope) == i);
+        bool hov = (!active && s.hovered_action == HitAction::SpotlightSelectScope && s.hovered_param == i);
+        float cw = std::max(54.0f, c.measure_text_width(lbl, 11.0f, active ? FontWeight::SemiBold : FontWeight::Medium, false) + 22.0f);
+        Rect cr{chip_x, chip_y, cw, chip_h};
+        c.fill_rounded_rect(cr, 13.0f, 13.0f, 13.0f, 13.0f,
+                            active ? tp.pill_active_bg : (hov ? tp.card_hover : tp.pill_bg));
+        c.stroke_rounded_rect(cr, 13.0f, 13.0f, 13.0f, 13.0f,
+                              active ? tp.pill_active_bg : (hov ? tp.border_strong : tp.border), 0.9f);
+        ui::draw_text_vcenter(c, lbl, cr, 10.8f, active ? FontWeight::SemiBold : FontWeight::Medium, false,
+                              active ? tp.pill_active_text : (hov ? white : muted), TextAlign::Center);
+        ui::add_hit(out_hits, cr, HitAction::SpotlightSelectScope, i);
+        chip_x += cw + 7.0f;
+    }
+    // Right subtle Tab hint
+    Rect tab_hint{panel.x + panel.w - 50.0f, chip_y + 3.0f, 34.0f, 20.0f};
+    c.fill_rounded_rect(tab_hint, 6.0f, 6.0f, 6.0f, 6.0f, tp.input_bg);
+    c.stroke_rounded_rect(tab_hint, 6.0f, 6.0f, 6.0f, 6.0f, tp.border, 0.8f);
+    ui::draw_text_vcenter(c, "tab", tab_hint, 9.2f, FontWeight::Medium, true, dim, TextAlign::Center);
+
+    // 3. Scrollable Results List (6 visible rows, 54px/row, matches Photo 2!)
+    const float list_top = panel.y + header_h + 42.0f;
+    const float footer_h = 22.0f;
+    const float list_h = std::max(54.0f, panel.h - (list_top - panel.y) - footer_h);
+    Rect list_rect{panel.x + 12.0f, list_top, panel.w - 24.0f, list_h};
+
+    const float row_h = 54.0f;
+    int total_n = static_cast<int>(s.spotlight_results.size());
+    float total_h = static_cast<float>(total_n) * row_h;
+    float max_scroll = std::max(0.0f, total_h - list_rect.h);
+    if (out_metrics) out_metrics->spotlight_max_scroll = max_scroll;
+    float scroll_y = std::max(0.0f, std::min(max_scroll, s.spotlight_visual_scroll_y));
+
+    if (total_n == 0) {
+        ui::draw_text_vcenter(c, ui::tr_text(lang, "No results", "Sonuç bulunamadı"),
+                              list_rect, 13.0f, FontWeight::Medium, false, muted, TextAlign::Center);
+    } else {
+        c.save();
+        c.clip_rounded_rect(list_rect, 0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = 0; i < total_n; ++i) {
+            float ry = list_rect.y + static_cast<float>(i) * row_h - scroll_y;
+            if (ry + row_h < list_rect.y - 2.0f || ry > list_rect.y + list_rect.h + 2.0f) continue;
+
+            const auto& item = s.spotlight_results[static_cast<size_t>(i)];
+            bool sel = (i == s.spotlight_selected_idx);
+            Rect row_r{list_rect.x, ry + 2.0f, list_rect.w, row_h - 4.0f};
+            if (sel) {
+                c.fill_rounded_rect(row_r, 12.0f, 12.0f, 12.0f, 12.0f, tp.card_hover);
+                c.stroke_rounded_rect(row_r, 12.0f, 12.0f, 12.0f, 12.0f, tp.border_strong, 1.0f);
+            }
+
+            Rect badge{row_r.x + 10.0f, row_r.y + (row_r.h - 34.0f) * 0.5f, 34.0f, 34.0f};
+            draw_spotlight_item_badge(c, item, badge, sel, tp);
+
+            float right_x = row_r.x + row_r.w - 10.0f;
+            Rect reveal_hit_r{};
+            bool has_reveal_btn = false;
+
+            if (sel) {
+                std::string hint_s = item.action_hint + "  ↵";
+                float hw = std::max(54.0f, c.measure_text_width(hint_s, 10.0f, FontWeight::SemiBold, false) + 18.0f);
+                Rect hr{right_x - hw, row_r.y + (row_r.h - 22.0f) * 0.5f, hw, 22.0f};
+                c.fill_rounded_rect(hr, 7.5f, 7.5f, 7.5f, 7.5f, tp.input_bg);
+                c.stroke_rounded_rect(hr, 7.5f, 7.5f, 7.5f, 7.5f, tp.border_strong, 0.9f);
+                ui::draw_text_vcenter(c, hint_s, hr, 9.8f, FontWeight::SemiBold, false, white, TextAlign::Center);
+                right_x = hr.x - 6.0f;
+
+                if ((item.kind == SpotlightItemKind::File || item.kind == SpotlightItemKind::Folder) &&
+                    !item.is_risky_exec) {
+                    Rect rf{right_x - 24.0f, row_r.y + (row_r.h - 22.0f) * 0.5f, 24.0f, 22.0f};
+                    bool rhov = (s.hovered_action == HitAction::SpotlightRevealItem && s.hovered_param == i);
+                    c.fill_rounded_rect(rf, 7.0f, 7.0f, 7.0f, 7.0f, rhov ? tp.pill_active_bg : tp.input_bg);
+                    c.stroke_rounded_rect(rf, 7.0f, 7.0f, 7.0f, 7.0f, tp.border, 0.85f);
+                    draw_spotlight_scope_glyph(c, 2, {rf.x + 12.0f, rf.y + 11.0f}, 11.0f,
+                                               rhov ? tp.pill_active_text : muted);
+                    reveal_hit_r = rf;
+                    has_reveal_btn = true;
+                    right_x = rf.x - 6.0f;
+                }
+            }
+
+            float tx = badge.x + badge.w + 12.0f;
+            float tw = std::max(80.0f, right_x - tx);
+            ui::draw_text_vcenter(c, item.title, Rect{tx, row_r.y + 5.0f, tw, 20.0f},
+                                  13.4f, FontWeight::SemiBold, false, white);
+            ui::draw_text_vcenter(c, item.subtitle, Rect{tx, row_r.y + 26.0f, tw, 17.0f},
+                                  10.4f, FontWeight::Regular, false, sel ? tp.mid : muted);
+
+            // Clamped visible hit rect inside list_rect
+            float htop = std::max(list_rect.y, row_r.y);
+            float hbot = std::min(list_rect.y + list_rect.h, row_r.y + row_r.h);
+            if (hbot > htop + 4.0f) {
+                ui::add_hit(out_hits, Rect{row_r.x, htop, row_r.w, hbot - htop}, HitAction::SpotlightSelectItem, i);
+                if (has_reveal_btn) {
+                    ui::add_hit(out_hits, reveal_hit_r.inset(-2.0f, -2.0f), HitAction::SpotlightRevealItem, i);
+                }
+            }
+        }
+        c.restore();
+    }
+
+    // 4. Calm bottom security & shortcut footer
+    ui::draw_text_vcenter(c, ui::tr_text(lang, "Safe local search · No files uploaded",
+                                         "Güvenli yerel arama · Dosyalar dışarı gönderilmez"),
+                          Rect{panel.x + 16.0f, panel.y + panel.h - footer_h + 1.0f, panel.w - 32.0f, footer_h - 3.0f},
+                          9.2f, FontWeight::Regular, false, dim, TextAlign::Center);
+    c.restore();
+}
+
 static void draw_hw_mini_island_content(
     Canvas& c,
     const AppState& s,
@@ -2118,7 +2602,7 @@ void draw_island(
     float shadow_pad,
     std::vector<HitRegion>* out_hits,
     DrawMetrics* out_metrics) {
-    ui::ScopedGlassTheme theme_guard(s.settings.glass_theme);
+    ui::ScopedGlassTheme theme_guard(s.settings.glass_theme, s.is_macos);
     if (out_hits) out_hits->clear();
     if (out_metrics) {
         out_metrics->chat_max_scroll = 0.0f;
@@ -2149,8 +2633,81 @@ void draw_island(
         return;
     }
 
-    if (sv.split_music_bubble || sv.hw_pill_visible) {
-        // Multi-Island Compact Mode: Main pill + optional detached Music circle + optional detached Hardware telemetry pill
+    // Photo 1: Floating Liquid Glass Spotlight Pill + 4 Detached Circular Scope Buttons (with liquid bubble bloom!)
+    if (sv.spotlight_compact_circles) {
+        ui::ThemePalette tp = ui::resolve_glass_palette();
+        Language lang = s.settings.language;
+        const float cx_view = view_w * 0.5f;
+
+        // Main Search Pill (Bubble 0)
+        const auto& b0 = sv.spotlight_bubbles[0];
+        if (b0.visible) {
+            Rect search_pill{cx_view + b0.dx, py + b0.dy, b0.w, b0.h};
+            float rad0 = b0.r;
+            c.save();
+            if (b0.alpha < 0.999f) c.set_alpha(b0.alpha);
+            ui::draw_black_glass_shell(c, search_pill, rad0, rad0, rad0, rad0, sv.border_col, sv.glow_col, 0.0f);
+            c.save();
+            c.clip_rounded_rect(search_pill, rad0, rad0, rad0, rad0);
+            float sc0 = std::max(0.55f, std::min(1.15f, search_pill.h / std::max(1.0f, sv.spotlight_circle_d)));
+            draw_spotlight_search_icon(c, {search_pill.x + 27.0f * sc0, search_pill.y + search_pill.h * 0.5f},
+                                       18.5f * sc0, tp.text);
+            if (s.caret_visible && b0.alpha > 0.7f) {
+                float ch = 23.0f * sc0;
+                c.fill_rounded_rect(Rect{search_pill.x + 48.0f * sc0, search_pill.y + (search_pill.h - ch) * 0.5f, 2.0f, ch},
+                                    1.0f, 1.0f, 1.0f, 1.0f, tp.text);
+            }
+            ui::draw_text_vcenter(c, ui::tr_text(lang, "Spotlight Search", "Spotlight Araması"),
+                                  Rect{search_pill.x + 54.0f * sc0, search_pill.y,
+                                       std::max(40.0f, search_pill.w - 70.0f * sc0), search_pill.h},
+                                  17.5f * sc0, FontWeight::Medium, false, tp.text.with_alpha(0.78f));
+            c.restore();
+            c.restore();
+        }
+
+        // 4 Detached Circular Scope Buttons: Apps, Files, Actions, Clipboard (staggered liquid droplets!)
+        for (int i = 0; i < 4; ++i) {
+            const auto& bi = sv.spotlight_bubbles[1 + i];
+            if (!bi.visible) continue;
+            int scope_id = i + 1;
+            Rect cr{cx_view + bi.dx, py + bi.dy, bi.w, bi.h};
+            float rad = bi.r;
+            bool hov = (s.hovered_action == HitAction::SpotlightSelectScope && s.hovered_param == scope_id);
+            c.save();
+            if (bi.alpha < 0.999f) c.set_alpha(bi.alpha);
+            ui::draw_black_glass_shell(c, cr, rad, rad, rad, rad,
+                                       hov ? tp.hi : sv.border_col, sv.glow_col,
+                                       hov ? 0.50f : 0.0f);
+            if (hov) {
+                c.fill_circle({cr.x + rad, cr.y + rad}, std::max(1.0f, rad - 1.5f), tp.card_hover);
+            }
+            float icon_sc = std::max(0.35f, std::min(1.15f, cr.h / std::max(1.0f, sv.spotlight_circle_d)));
+            draw_spotlight_scope_glyph(c, scope_id, {cr.x + rad, cr.y + rad}, 21.0f * icon_sc,
+                                       hov ? tp.hi : tp.text);
+            c.restore();
+            if (s.spotlight_phase != SpotlightPhase::SpotlightClosing) {
+                ui::add_hit(out_hits, cr, HitAction::SpotlightSelectScope, scope_id);
+            }
+        }
+        return;
+    }
+
+    // Apply liquid bubble transform (Top retract / re-emerge & Photo 2 Spotlight bloom/close)
+    const bool has_bubble_xform =
+        (std::fabs(sv.window_scale_x - 1.0f) > 0.001f ||
+         std::fabs(sv.window_scale_y - 1.0f) > 0.001f ||
+         std::fabs(sv.window_y_nudge) > 0.05f);
+    if (has_bubble_xform) {
+        float pivot_x = view_w * 0.5f;
+        float pivot_y = py + h * 0.5f;
+        c.save();
+        c.translate(pivot_x, pivot_y + sv.window_y_nudge);
+        c.scale(sv.window_scale_x, sv.window_scale_y);
+        c.translate(-pivot_x, -pivot_y);
+    }
+
+    if (sv.split_music_bubble || sv.hw_pill_visible || sv.spot_btn_visible) {
+        // Multi-Island Compact Mode: Main pill + optional detached Music circle + Hardware pill + Spotlight button
         ui::ThemePalette tp = ui::resolve_glass_palette();
 
         Rect main_pill{px + sv.split_main_x, py, sv.split_main_w, h};
@@ -2204,6 +2761,27 @@ void draw_island(
             ui::add_hit(out_hits, Rect{hwp.x - 2.0f, 0.0f, hwp.w + 4.0f, hwp.y + hwp.h + 2.0f},
                         HitAction::OpenHardwareSettings, 0, false);
         }
+
+        if (sv.spot_btn_visible) {
+            Rect sbtn{px + sv.spot_btn_x, py, sv.spot_btn_d, h};
+            float sbr = h * 0.5f;
+            bool sb_hov = (s.hovered_action == HitAction::OpenSpotlight);
+            ui::draw_black_glass_shell(c, sbtn, sbr, sbr, sbr, sbr,
+                                       sb_hov ? tp.hi : sv.border_col, sv.glow_col,
+                                       sb_hov ? 0.65f : 0.0f);
+            c.save();
+            c.clip_rounded_rect(sbtn, sbr, sbr, sbr, sbr);
+            c.set_alpha(sv.eye_fade);
+            if (sb_hov) {
+                c.fill_circle({sbtn.x + sbr, sbtn.y + sbr}, std::max(1.0f, sbr - 1.5f), tp.card_hover);
+            }
+            draw_spotlight_search_icon(c, {sbtn.x + sbr, sbtn.y + sbr}, h * 0.46f,
+                                       sb_hov ? tp.hi : tp.text);
+            c.restore();
+            ui::add_hit(out_hits, Rect{sbtn.x - 2.0f, 0.0f, sbtn.w + 4.0f, sbtn.y + sbtn.h + 2.0f},
+                        HitAction::OpenSpotlight, 0, false);
+        }
+        if (has_bubble_xform) c.restore();
         return;
     }
 
@@ -2254,6 +2832,8 @@ void draw_island(
         c.set_alpha(fade);
         draw_island_update_alert_content(c, s, pill, out_hits);
         c.restore();
+    } else if (s.mode == IslandMode::Spotlight && w >= 300.0f && h >= 44.0f) {
+        draw_island_spotlight_content(c, s, pill, out_hits, out_metrics);
     } else if (sv.eye_fade > 0.01f) {
         c.save();
         c.set_alpha(sv.eye_fade);
@@ -2264,6 +2844,7 @@ void draw_island(
     }
 
     c.restore();
+    if (has_bubble_xform) c.restore();
 }
 
 } // namespace piko

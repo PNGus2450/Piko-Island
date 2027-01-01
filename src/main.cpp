@@ -1,6 +1,7 @@
 #include "core/config.hpp"
 #include "core/ipc.hpp"
 #include "core/platform.hpp"
+#include "core/types.hpp"
 
 #include <iostream>
 #include <string>
@@ -12,7 +13,7 @@ int main(int argc, char* argv[]) {
         std::string arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             std::cout
-                << "Piko Island 5.3 - Cross-platform Dynamic Island desktop companion\n"
+                << "Piko Island " << piko::kAppVersion << " - Cross-platform Dynamic Island desktop companion\n"
                 << "Usage:\n"
                 << "  piko-island                 Launch Piko Island (or toggle running instance)\n"
                 << "  piko-island --toggle        Toggle island expand/collapse\n"
@@ -20,7 +21,7 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg == "--version" || arg == "-v") {
-            std::cout << "piko-island 5.3\n";
+            std::cout << "piko-island " << piko::kAppVersion << "\n";
             return 0;
         }
         if (arg == "--toggle") {

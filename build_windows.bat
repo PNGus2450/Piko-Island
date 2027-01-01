@@ -19,7 +19,7 @@ if %errorlevel% neq 0 (
 
 where cl >nul 2>nul
 if %errorlevel%==0 (
-    echo Building Piko Island v5.3 with MSVC cl.exe...
+    echo Building Piko Island v6.0 with MSVC cl.exe...
     set RES_OBJ=
     where rc >nul 2>nul
     if %errorlevel%==0 (
@@ -34,6 +34,7 @@ if %errorlevel%==0 (
         src\core\file_share.cpp ^
         src\core\i18n.cpp ^
         src\core\ipc.cpp ^
+        src\core\spotlight.cpp ^
         src\core\app.cpp ^
         src\core\ui_draw.cpp ^
         src\core\ui_draw_tabs.cpp ^
@@ -50,6 +51,7 @@ if %errorlevel%==0 (
         src\core\file_share.cpp ^
         src\core\i18n.cpp ^
         src\core\ipc.cpp ^
+        src\core\spotlight.cpp ^
         src\core\app.cpp ^
         src\core\ui_draw.cpp ^
         src\core\ui_draw_tabs.cpp ^
@@ -69,7 +71,7 @@ if %errorlevel%==0 (
 
 where cmake >nul 2>nul
 if %errorlevel%==0 (
-    echo Building Piko Island v5.3 with CMake...
+    echo Building Piko Island v6.0 with CMake...
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     if %errorlevel% neq 0 goto :fail
     cmake --build build --config Release

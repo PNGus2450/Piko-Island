@@ -9,7 +9,7 @@
 
 namespace piko {
 
-inline constexpr const char* kAppVersion = "5.3";
+inline constexpr const char* kAppVersion = "6.0";
 
 struct Color {
     float r = 0.0f;
@@ -64,6 +64,7 @@ enum class IslandMode {
     DropTarget,
     MailAlert,
     UpdateAlert,
+    Spotlight,
     QuickMenu,
     Expanded
 };
@@ -159,12 +160,15 @@ enum class Language {
     ZH_TW = 12
 };
 
+inline constexpr int kHotkeyCount = 6;
+
 enum class HotkeyId {
     ToggleExpand = 1,
     ToggleTimer = 2,
     ToggleStopwatch = 3,
     AskScreen = 4,
-    ToggleHide = 5
+    ToggleHide = 5,
+    ToggleSpotlight = 6
 };
 
 inline constexpr uint32_t kModCtrl  = 1u << 0;
@@ -414,8 +418,68 @@ struct MailSummary {
     float max_scroll_y = 0.0f;
 };
 
+enum class SpotlightScope {
+    All = 0,
+    Apps = 1,
+    Files = 2,
+    Actions = 3,
+    Clipboard = 4
+};
+
+enum class SpotlightPhase {
+    None = 0,
+    TopRetracting = 1,
+    SpotlightOpen = 2,
+    SpotlightClosing = 3,
+    TopReemerging = 4
+};
+
+enum class SpotlightItemKind {
+    App = 0,
+    Folder = 1,
+    File = 2,
+    Calculator = 3,
+    Action = 4,
+    Clipboard = 5,
+    WebSearch = 6,
+    AskPikoAi = 7
+};
+
+struct SpotlightFileEntry {
+    std::string name;
+    std::string path;
+    std::string parent_name;
+    std::string ext_upper;
+    bool is_dir = false;
+    bool is_risky_exec = false;
+    uint64_t size_bytes = 0;
+    int64_t modified_epoch = 0;
+};
+
+struct SpotlightResult {
+    SpotlightItemKind kind = SpotlightItemKind::File;
+    std::string title;
+    std::string subtitle;
+    std::string action_hint;
+    std::string payload;
+    std::string parent_name;
+    std::string ext_upper;
+    bool is_risky_exec = false;
+    int score = 0;
+};
+
+enum class UpdateCheckState {
+    Idle = 0,
+    Checking = 1,
+    UpToDate = 2,
+    UpdateAvailable = 3,
+    Offline = 4,
+    Error = 5
+};
+
 struct UpdateInfo {
     bool available = false;
+    UpdateCheckState check_state = UpdateCheckState::Idle;
     std::string version_tag;
     std::string release_title;
     std::string release_url;
@@ -448,6 +512,7 @@ struct Settings {
     bool hover_to_expand = true;
     bool weather_enabled = true;
     bool launch_at_login = true;
+    bool macos_accessibility_prompted = false;
     Language language = Language::EN;
     bool language_chosen = false;
     int top_offset_mode = 1;     // legacy compatibility (derived from top_offset_px)
@@ -462,10 +527,11 @@ struct Settings {
     bool hw_show_gpu_usage = true;
     bool hw_show_gpu_temp = true;
     bool hw_on_left = true;
+    bool show_spotlight_button = true;
     int apps_max_count = 12; // 8, 12, or 16
     int tab_order[10] = {2, 4, 1, 3, 9, 0, 10, 6, 7, 8};
     int tab_scale_mode[12] = {1, 1, 1, 2, 1, 1, 1, 1, 1, 4, 1, 1}; // 0: 0.75x, 1: 1x, 2: 1.25x, 3: 1.50x, 4: 1.15x
-    HotkeyBinding hotkeys[5] = {}; // indices 0..4 => HotkeyId 1..5
+    HotkeyBinding hotkeys[kHotkeyCount] = {}; // indices 0..5 => HotkeyId 1..6
     AiProvider ai_provider = AiProvider::Gemini;
     std::string api_key;
     std::string ai_model = "gemini-3.5-flash-lite";
@@ -553,6 +619,8 @@ enum class HitAction {
     DismissMailAlert,
     OpenUpdateAlert,
     DismissUpdateAlert,
+    CheckForUpdates,
+    OpenUpdateRelease,
     NewMailUrl,
     OpenGmailSettings,
     OpenAppPasswordUrl,
@@ -593,7 +661,12 @@ enum class HitAction {
     VolumeSliderTrack,
     VolumeToggleMute,
     SplitMusicBubble,
-    DockReorderSlot
+    DockReorderSlot,
+    SpotlightSelectScope,
+    SpotlightSelectItem,
+    SpotlightRevealItem,
+    SpotlightClearQuery,
+    OpenSpotlight
 };
 
 struct HitRegion {

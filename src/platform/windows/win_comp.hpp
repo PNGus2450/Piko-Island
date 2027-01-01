@@ -656,12 +656,12 @@ public:
         host_base_brush->Release();
         if (!blur_brush_compact_) { const char* st = fail_stage_; HRESULT eh = fail_hr_; shutdown(); fail_stage_ = st; fail_hr_ = eh; return false; }
 
-        // 8. Create 3 GPU-clipped backdrop SpriteVisuals (Main pill + Split Music Bubble + Hardware Telemetry Pill)
+        // 8. Create 5 GPU-clipped backdrop SpriteVisuals (Main pill + up to 4 detached circles/pills for Split & Spotlight)
         IVisualCollectionAbi* children = nullptr;
         hr = root_container_->get_Children(&children);
         if (FAILED(hr) || !children) return fail("get_children", hr);
 
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kMaxBlurSlots; ++i) {
             if (!create_blur_slot(slots_[i], children)) {
                 children->Release();
                 return fail("create_blur_slot", E_FAIL);
@@ -694,7 +694,7 @@ public:
         if (swap_chain_) { swap_chain_->Release(); swap_chain_ = nullptr; }
         if (ui_vis_) { ui_vis_->Release(); ui_vis_ = nullptr; }
         if (ui_sprite_) { ui_sprite_->Release(); ui_sprite_ = nullptr; }
-        for (int i = 2; i >= 0; --i) slots_[i].release();
+        for (int i = kMaxBlurSlots - 1; i >= 0; --i) slots_[i].release();
         if (blur_brush_compact_) { blur_brush_compact_->Release(); blur_brush_compact_ = nullptr; }
         if (blur_brush_expanded_) { blur_brush_expanded_->Release(); blur_brush_expanded_ = nullptr; }
         if (host_backdrop_) { host_backdrop_->Release(); host_backdrop_ = nullptr; }
@@ -726,9 +726,15 @@ public:
         return ensure_swap_chain(px_w, px_h);
     }
 
+    void set_root_opacity(float opacity) {
+        if (!initialized_ || !root_vis_) return;
+        float op = std::max(0.0f, std::min(1.0f, opacity));
+        root_vis_->put_Opacity(op);
+    }
+
     void set_backdrop_hidden() {
         if (!initialized_) return;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < kMaxBlurSlots; ++i) {
             if (slots_[i].visual) slots_[i].visual->put_IsVisible(0);
         }
     }
@@ -742,11 +748,13 @@ public:
         float h_px,
         float r_px,
         bool flat_top,
-        bool compact_blur) {
-        if (!initialized_ || slot_index < 0 || slot_index >= 3) return;
+        bool compact_blur,
+        float opacity = 1.0f) {
+        if (!initialized_ || slot_index < 0 || slot_index >= kMaxBlurSlots) return;
         BlurSlot& sl = slots_[slot_index];
         if (!sl.visual || !sl.rrect || !sl.sprite) return;
-        if (!visible || w_px < 1.0f || h_px < 1.0f) {
+        float op = std::max(0.0f, std::min(1.0f, opacity));
+        if (!visible || w_px < 1.0f || h_px < 1.0f || op <= 0.005f) {
             sl.visual->put_IsVisible(0);
             return;
         }
@@ -755,6 +763,7 @@ public:
             sl.using_compact_brush = compact_blur;
         }
         float rad = std::max(0.0f, std::min(r_px, std::min(w_px, h_px) * 0.5f));
+        sl.visual->put_Opacity(op);
         sl.visual->put_Offset({x_px, y_px, 0.0f});
         sl.visual->put_Size({w_px, h_px});
         if (flat_top && rad > 0.5f) {
@@ -980,7 +989,8 @@ private:
     ICompositionBrushAbi* blur_brush_expanded_ = nullptr;
     ICompositionBrushAbi* blur_brush_compact_ = nullptr;
 
-    BlurSlot slots_[3];
+    static constexpr int kMaxBlurSlots = 5;
+    BlurSlot slots_[kMaxBlurSlots];
 
     ISpriteVisualAbi* ui_sprite_ = nullptr;
     IVisualAbi* ui_vis_ = nullptr;

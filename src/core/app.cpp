@@ -4,6 +4,7 @@
 #include "i18n.hpp"
 #include "json.hpp"
 #include "qrcode.hpp"
+#include "spotlight.hpp"
 #include "ui_draw.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <ctime>
 #include <filesystem>
 #include <sstream>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -123,6 +125,9 @@ bool is_settings_field(int field_id) {
 }
 
 std::string* active_text_target(AppState& s) {
+    if (s.mode == IslandMode::Spotlight) {
+        return &s.spotlight_query;
+    }
     if (s.mode != IslandMode::Expanded) return nullptr;
     if (s.active_tab == ExpandedTab::Piko && s.focused_text_field == 4) {
         return &s.chat.input;
@@ -1208,9 +1213,13 @@ float top_offset_px_for_settings(const Settings& s) {
 }
 
 HotkeyBinding effective_hotkey_binding(const Settings& s, int hotkey_id_1based, bool is_macos) {
-    int idx = std::max(0, std::min(4, hotkey_id_1based - 1));
+    int idx = std::max(0, std::min(kHotkeyCount - 1, hotkey_id_1based - 1));
     if (!s.hotkeys[idx].is_default()) {
         return s.hotkeys[idx];
+    }
+    if (idx == 5) {
+        // Spotlight / Piko Run: Alt+Space on Windows (PowerToys Run), Option+Space on macOS
+        return HotkeyBinding{kModAlt, 0x20u};
     }
     static constexpr uint32_t kDefVk[5] = {0x20u, 'T', 'S', 'A', 'I'};
     HotkeyBinding def;
@@ -1433,6 +1442,7 @@ void compute_target_geometry(const AppState& s, float& out_w, float& out_h, floa
             const bool split_music = idle_split_music_active(s);
             const bool idle_active = (timer_active || idle_music_active(s));
             const bool hw_active = hw_island_active(s);
+            const bool spot_btn = spotlight_btn_active(s);
             const float sx = scale_factor_for_3step(s.settings.idle_scale_x_mode);
             const float sy = scale_factor_for_idle_y(s.settings.idle_scale_y_mode);
             const float base_w = notched ? 196.0f : 86.0f;
@@ -1442,6 +1452,7 @@ void compute_target_geometry(const AppState& s, float& out_w, float& out_h, floa
             float total_w = main_w;
             if (split_music) total_w += 8.0f + out_h;
             if (hw_active) total_w += 8.0f + compute_hw_pill_width(s);
+            if (spot_btn) total_w += 8.0f + out_h;
             out_w = total_w;
             out_r = std::min(main_w, out_h) * 0.5f;
             break;
@@ -1457,6 +1468,22 @@ void compute_target_geometry(const AppState& s, float& out_w, float& out_h, floa
             out_h = 84.0f;
             out_r = 24.0f;
             break;
+        case IslandMode::Spotlight: {
+            bool compact_bar = (s.spotlight_query.empty() && s.spotlight_scope == SpotlightScope::All);
+            if (compact_bar) {
+                out_w = 682.0f; // 440 search pill + 10 gap + 4x52 circles + 3x8 gaps
+                out_h = 52.0f;
+                out_r = 26.0f;
+            } else {
+                out_w = 660.0f;
+                int visible_rows = std::max(1, std::min(6, static_cast<int>(s.spotlight_results.size())));
+                float raw_h = 104.0f + static_cast<float>(visible_rows) * 54.0f + 22.0f;
+                float sh = (s.screen_h > 320.0f) ? s.screen_h : 1280.0f;
+                out_h = std::min(raw_h, std::max(240.0f, std::round(sh * 0.62f)));
+                out_r = 24.0f;
+            }
+            break;
+        }
         case IslandMode::QuickMenu:
             out_w = 248.0f;
             out_h = 268.0f;
@@ -1488,6 +1515,10 @@ bool hw_island_active(const AppState& s) {
     if (!s.settings.hw_show_island) return false;
     return s.settings.hw_show_cpu_usage ||
            s.settings.hw_show_gpu_usage || s.settings.hw_show_gpu_temp;
+}
+
+bool spotlight_btn_active(const AppState& s) {
+    return s.settings.show_spotlight_button;
 }
 
 float compute_hw_pill_width(const AppState& s) {
@@ -1596,6 +1627,8 @@ void AppController::init() {
     AppState snap;
     bool start_weather = false;
     bool start_gmail = false;
+    bool save_ax_prompt_flag = false;
+    bool prompt_macos_ax = false;
     bool online_now = platform_ ? platform_->is_online() : true;
     float sw = 2048.0f, sh = 1280.0f;
     if (platform_) platform_->get_screen_size(sw, sh);
@@ -1664,9 +1697,34 @@ void AppController::init() {
         state_.top_offset_spring.snap(static_cast<float>(std::max(0, std::min(32, loaded.top_offset_px))));
         state_.dock_pill_initialized = false;
         state_.settings_pill_y_spring.snap(static_cast<float>(state_.settings_tab));
+        state_.spotlight_bubble_spring.stiffness = 380.0f;
+        state_.spotlight_bubble_spring.damping = 27.0f;
+        state_.spotlight_bubble_spring.snap(1.0f);
+        for (int i = 0; i < 4; ++i) {
+            state_.spotlight_circle_springs[i].stiffness = 420.0f;
+            state_.spotlight_circle_springs[i].damping = 26.5f;
+            state_.spotlight_circle_springs[i].snap(1.0f);
+        }
+        state_.top_bubble_spring.stiffness = 360.0f;
+        state_.top_bubble_spring.damping = 25.5f;
+        state_.top_bubble_spring.snap(1.0f);
+        if (is_macos && platform_ && !state_.settings.macos_accessibility_prompted) {
+            state_.settings.macos_accessibility_prompted = true;
+            save_ax_prompt_flag = true;
+            if (!platform_->media_control_trusted()) {
+                prompt_macos_ax = true;
+            }
+        }
         snap = state_;
         start_weather = snap.is_online && snap.settings.weather_enabled;
         start_gmail = snap.is_online && snap.mail.configured;
+    }
+
+    if (save_ax_prompt_flag && platform_) {
+        save_settings(cfg_dir, snap.settings);
+    }
+    if (prompt_macos_ax && platform_) {
+        platform_->request_media_control_permission();
     }
 
     if (platform_) {
@@ -1680,6 +1738,7 @@ void AppController::init() {
     sync_window_bounds(snap);
     refresh_apps();
     refresh_media(false);
+    refresh_spotlight_index(true);
     if (start_weather) {
         start_weather_fetch(snap.settings.weather_city);
     }
@@ -1735,7 +1794,7 @@ void AppController::flush_settings_if_dirty() {
 
 void AppController::refresh_hotkey_status_locked() {
     if (!platform_) return;
-    for (int i = 1; i <= 5; ++i) {
+    for (int i = 1; i <= kHotkeyCount; ++i) {
         state_.hotkey_bound[i] = platform_->hotkey_bound(static_cast<HotkeyId>(i));
     }
 }
@@ -1864,9 +1923,15 @@ void AppController::load_tray_file_locked(const std::string& path) {
 
 void AppController::sync_window_bounds(const AppState& snap) {
     if (!platform_) return;
-    float top_off = (snap.mode == IslandMode::Tucked)
-                        ? 0.0f
-                        : top_offset_px_for_settings(snap.settings);
+    float top_off = 0.0f;
+    if (snap.mode == IslandMode::Tucked) {
+        top_off = 0.0f;
+    } else if (snap.mode == IslandMode::Spotlight) {
+        float sh = (snap.screen_h > 320.0f) ? snap.screen_h : 1280.0f;
+        top_off = std::max(60.0f, std::round(sh * 0.21f));
+    } else {
+        top_off = top_offset_px_for_settings(snap.settings);
+    }
     bool settled = snap.width_spring.settled() && snap.height_spring.settled();
     bool compact_settled = settled && (snap.mode == IslandMode::Idle || snap.mode == IslandMode::Tucked);
     float pad = compact_settled ? kCompactShadowPad : kShadowPad;
@@ -1884,6 +1949,9 @@ void AppController::sync_window_bounds(const AppState& snap) {
         if (snap.mode == IslandMode::Expanded) {
             env_w_ = std::max(max_exp_w, std::ceil(want_w * 0.5f) * 2.0f);
             env_h_ = std::max(max_exp_h, std::ceil(want_h * 0.5f) * 2.0f);
+        } else if (snap.mode == IslandMode::Spotlight) {
+            env_w_ = std::max(684.0f, std::ceil(want_w * 0.5f) * 2.0f);
+            env_h_ = std::max(456.0f, std::ceil(want_h * 0.5f) * 2.0f);
         } else if (!settled) {
             env_w_ = std::max(env_w_, want_w);
             env_h_ = std::max(env_h_, want_h);
@@ -2278,6 +2346,7 @@ bool AppController::on_tick(double dt) {
         if (state_.hovered && state_.settings.hover_to_expand && !state_.file_drag_active &&
             state_.hover_reopen_cooldown <= 0.0 &&
             state_.hovered_action != HitAction::OpenHardwareSettings &&
+            state_.hovered_action != HitAction::OpenSpotlight &&
             (state_.mode == IslandMode::Idle || state_.mode == IslandMode::Tucked)) {
             state_.hover_expand_delay += dt;
             if (state_.hover_expand_delay >= 0.20) {
@@ -2295,7 +2364,7 @@ bool AppController::on_tick(double dt) {
                 need_redraw = true;
             }
             keep_anim = true;
-        } else if (!state_.hovered) {
+        } else {
             state_.hover_expand_delay = 0.0;
         }
 
@@ -2385,6 +2454,88 @@ bool AppController::on_tick(double dt) {
             keep_anim = true;
             need_redraw = true;
         }
+        if (std::fabs(state_.spotlight_visual_scroll_y - state_.spotlight_scroll_y) > 0.25f) {
+            state_.spotlight_visual_scroll_y += (state_.spotlight_scroll_y - state_.spotlight_visual_scroll_y) * scroll_lerp;
+            if (std::fabs(state_.spotlight_visual_scroll_y - state_.spotlight_scroll_y) <= 0.25f) {
+                state_.spotlight_visual_scroll_y = state_.spotlight_scroll_y;
+            }
+            keep_anim = true;
+            need_redraw = true;
+        }
+
+        // Liquid bubble transition choreography between Top Island and floating Spotlight
+        if (state_.spotlight_phase == SpotlightPhase::TopRetracting) {
+            state_.spotlight_phase_t += static_cast<float>(dt);
+            keep_anim = true;
+            need_sync_bounds = true;
+            need_redraw = true;
+            if (state_.spotlight_phase_t >= 0.13f) {
+                enter_spotlight_mode_locked();
+            }
+        } else if (state_.spotlight_phase == SpotlightPhase::SpotlightOpen) {
+            state_.spotlight_phase_t += static_cast<float>(dt);
+            float prev_sb = state_.spotlight_bubble_spring.value;
+            state_.spotlight_bubble_spring.step(static_cast<float>(dt), 0.002f, 0.008f);
+            bool bub_moving = !state_.spotlight_bubble_spring.settled(0.002f, 0.008f) ||
+                              std::fabs(state_.spotlight_bubble_spring.value - prev_sb) > 0.0005f;
+            for (int i = 0; i < 4; ++i) {
+                float delay = 0.020f + static_cast<float>(i) * 0.024f;
+                if (state_.spotlight_phase_t >= delay) {
+                    state_.spotlight_circle_springs[i].target = 1.0f;
+                } else {
+                    bub_moving = true;
+                }
+                float prev_cs = state_.spotlight_circle_springs[i].value;
+                state_.spotlight_circle_springs[i].step(static_cast<float>(dt), 0.002f, 0.008f);
+                if (!state_.spotlight_circle_springs[i].settled(0.002f, 0.008f) ||
+                    std::fabs(state_.spotlight_circle_springs[i].value - prev_cs) > 0.0005f) {
+                    bub_moving = true;
+                }
+            }
+            bool spot_expanded = (!state_.spotlight_query.empty() || state_.spotlight_scope != SpotlightScope::All);
+            if (spot_expanded && state_.spotlight_panel_fade < 1.0f) {
+                state_.spotlight_panel_fade = std::min(1.0f, state_.spotlight_panel_fade + static_cast<float>(dt) / 0.16f);
+                bub_moving = true;
+            }
+            if (bub_moving) {
+                keep_anim = true;
+                need_sync_bounds = true;
+                need_redraw = true;
+            }
+        } else if (state_.spotlight_phase == SpotlightPhase::SpotlightClosing) {
+            state_.spotlight_phase_t += static_cast<float>(dt);
+            keep_anim = true;
+            need_sync_bounds = true;
+            need_redraw = true;
+            if (state_.spotlight_phase_t >= 0.13f) {
+                IslandMode back = (state_.pre_spotlight_mode == IslandMode::Tucked)
+                                      ? IslandMode::Tucked
+                                      : IslandMode::Idle;
+                set_mode_locked(back);
+                float tw = 86.0f, th = 26.0f, tr = 13.0f;
+                compute_target_geometry(state_, tw, th, tr);
+                state_.width_spring.snap(tw);
+                state_.height_spring.snap(th);
+                state_.radius_spring.snap(tr);
+                state_.spotlight_phase = SpotlightPhase::TopReemerging;
+                state_.spotlight_phase_t = 0.0f;
+                state_.top_bubble_spring.stiffness = 360.0f;
+                state_.top_bubble_spring.damping = 25.5f;
+                state_.top_bubble_spring.snap(0.0f);
+                state_.top_bubble_spring.target = 1.0f;
+            }
+        } else if (state_.spotlight_phase == SpotlightPhase::TopReemerging) {
+            state_.spotlight_phase_t += static_cast<float>(dt);
+            state_.top_bubble_spring.step(static_cast<float>(dt), 0.002f, 0.008f);
+            keep_anim = true;
+            need_sync_bounds = true;
+            need_redraw = true;
+            if (state_.top_bubble_spring.settled(0.002f, 0.008f)) {
+                state_.top_bubble_spring.snap(1.0f);
+                state_.spotlight_phase = SpotlightPhase::None;
+                state_.spotlight_phase_t = 0.0f;
+            }
+        }
 
         if (state_.tab_switch_fade < 1.0f) {
             state_.tab_switch_fade = std::min(1.0f, state_.tab_switch_fade + static_cast<float>(dt) / 0.20f);
@@ -2439,15 +2590,18 @@ bool AppController::on_tick(double dt) {
         }
         was_geom_settled_ = geom_settled;
 
-        if (state_.mode != IslandMode::Expanded && state_.focused_text_field != 0) {
+        if (state_.mode != IslandMode::Expanded && state_.mode != IslandMode::Spotlight &&
+            state_.spotlight_phase != SpotlightPhase::TopRetracting &&
+            state_.focused_text_field != 0) {
             state_.focused_text_field = 0;
             state_.text_input_explicit = false;
             state_.text_select_all = false;
             need_text_off = true;
         }
-        if (state_.mode == IslandMode::Expanded &&
-            state_.active_tab == ExpandedTab::Piko &&
-            state_.focused_text_field == 4 &&
+        if (((state_.mode == IslandMode::Expanded &&
+              state_.active_tab == ExpandedTab::Piko &&
+              state_.focused_text_field == 4) ||
+             state_.mode == IslandMode::Spotlight) &&
             !state_.show_language_onboarding) {
             keep_anim = true;
             if (geom_settled) {
@@ -2811,6 +2965,10 @@ void AppController::render(Canvas& canvas, float view_w, float view_h) {
                    snap.settings_tab == SettingsTab::Layout) {
             state_.home_looks_max_scroll_y = metrics.home_looks_max_scroll;
             state_.home_looks_scroll_y = std::max(0.0f, std::min(state_.home_looks_scroll_y, state_.home_looks_max_scroll_y));
+        } else if (snap.mode == IslandMode::Spotlight) {
+            state_.spotlight_max_scroll_y = metrics.spotlight_max_scroll;
+            state_.spotlight_scroll_y = std::max(0.0f, std::min(state_.spotlight_scroll_y, state_.spotlight_max_scroll_y));
+            state_.spotlight_visual_scroll_y = std::max(0.0f, std::min(state_.spotlight_visual_scroll_y, state_.spotlight_max_scroll_y));
         }
     }
 }
@@ -2917,18 +3075,23 @@ void AppController::render_drop_content(Canvas& canvas, float view_w, float view
     AppState drop_s = snap;
     bool is_mail_alert = (snap.mode == IslandMode::MailAlert);
     bool is_update_alert = (snap.mode == IslandMode::UpdateAlert);
+    bool is_spotlight = (snap.mode == IslandMode::Spotlight);
     bool is_alert = is_mail_alert || is_update_alert;
-    drop_s.mode = is_update_alert ? IslandMode::UpdateAlert
-                                  : (is_mail_alert ? IslandMode::MailAlert : IslandMode::DropTarget);
-    float dw = is_alert ? 396.0f : 340.0f;
-    float dh = is_alert ? 84.0f : 104.0f;
+    drop_s.mode = is_spotlight ? IslandMode::Spotlight
+                               : (is_update_alert ? IslandMode::UpdateAlert
+                                                  : (is_mail_alert ? IslandMode::MailAlert : IslandMode::DropTarget));
+    float dw = is_spotlight ? 660.0f : (is_alert ? 396.0f : 340.0f);
+    float dh = is_spotlight ? 340.0f : (is_alert ? 84.0f : 104.0f);
     float dr = 24.0f;
     compute_target_geometry(drop_s, dw, dh, dr);
     float px = (view_w - dw) * 0.5f;
     float py = pad * 0.25f;
     if (py + dh > view_h - 2.0f) py = std::max(0.0f, view_h - dh - 2.0f);
     std::vector<HitRegion> hits;
-    if (is_update_alert) {
+    DrawMetrics metrics;
+    if (is_spotlight) {
+        draw_island_spotlight_content(canvas, snap, Rect{px, py, dw, dh}, &hits, &metrics);
+    } else if (is_update_alert) {
         draw_island_update_alert_content(canvas, snap, Rect{px, py, dw, dh}, &hits);
     } else if (is_mail_alert) {
         draw_island_mail_alert_content(canvas, snap, Rect{px, py, dw, dh}, &hits);
@@ -2939,8 +3102,14 @@ void AppController::render_drop_content(Canvas& canvas, float view_w, float view
         std::lock_guard<std::mutex> lock(mu_);
         if (state_.mode == IslandMode::DropTarget ||
             state_.mode == IslandMode::MailAlert ||
-            state_.mode == IslandMode::UpdateAlert) {
+            state_.mode == IslandMode::UpdateAlert ||
+            state_.mode == IslandMode::Spotlight) {
             hit_regions_ = std::move(hits);
+            if (state_.mode == IslandMode::Spotlight) {
+                state_.spotlight_max_scroll_y = metrics.spotlight_max_scroll;
+                state_.spotlight_scroll_y = std::max(0.0f, std::min(state_.spotlight_scroll_y, state_.spotlight_max_scroll_y));
+                state_.spotlight_visual_scroll_y = std::max(0.0f, std::min(state_.spotlight_visual_scroll_y, state_.spotlight_max_scroll_y));
+            }
         }
     }
 }
@@ -3103,6 +3272,16 @@ void AppController::on_mouse_move(Point local_pt) {
                     need_redraw = true;
                 }
 
+                if (state_.mode == IslandMode::Spotlight &&
+                    (state_.hovered_action == HitAction::SpotlightSelectItem ||
+                     state_.hovered_action == HitAction::SpotlightRevealItem) &&
+                    state_.hovered_param >= 0 &&
+                    state_.hovered_param < static_cast<int>(state_.spotlight_results.size()) &&
+                    state_.spotlight_selected_idx != state_.hovered_param) {
+                    state_.spotlight_selected_idx = state_.hovered_param;
+                    need_redraw = true;
+                }
+
                 if (!state_.hovered) {
                     state_.hovered = true;
                     state_.hover_spring.target = 1.0f;
@@ -3203,6 +3382,10 @@ void AppController::on_mouse_down(Point local_pt) {
     AppState snap;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (state_.spotlight_phase == SpotlightPhase::TopReemerging) {
+            state_.spotlight_phase = SpotlightPhase::None;
+            state_.top_bubble_spring.snap(1.0f);
+        }
         if (state_.confirm_hotkey_open) return;
 
         for (auto it = hit_regions_.rbegin(); it != hit_regions_.rend(); ++it) {
@@ -3418,15 +3601,33 @@ void AppController::on_right_click(Point local_pt) {
 void AppController::on_outside_click() {
     flush_settings_if_dirty();
     bool changed = false;
+    bool need_sync = false;
     AppState snap;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if ((state_.mode == IslandMode::Expanded && !state_.show_language_onboarding) ||
-            state_.mode == IslandMode::QuickMenu) {
+        if (state_.spotlight_phase == SpotlightPhase::TopRetracting) {
+            float cur_p = std::clamp(1.0f - state_.spotlight_phase_t / 0.13f, 0.15f, 0.95f);
+            state_.spotlight_phase = SpotlightPhase::TopReemerging;
+            state_.spotlight_phase_t = 0.0f;
+            state_.top_bubble_spring.snap(cur_p);
+            state_.top_bubble_spring.target = 1.0f;
+            state_.focused_text_field = 0;
+            state_.text_input_explicit = false;
+            changed = true;
+            snap = state_;
+        } else if (state_.mode == IslandMode::Spotlight) {
+            if (state_.spotlight_phase != SpotlightPhase::SpotlightClosing) {
+                begin_spotlight_close_locked();
+                changed = true;
+                snap = state_;
+            }
+        } else if ((state_.mode == IslandMode::Expanded && !state_.show_language_onboarding) ||
+                   state_.mode == IslandMode::QuickMenu) {
             state_.calendar_adding_event = false;
             state_.hover_reopen_cooldown = 0.35;
             set_mode_locked(IslandMode::Idle);
             changed = true;
+            need_sync = true;
             snap = state_;
         }
     }
@@ -3436,7 +3637,7 @@ void AppController::on_outside_click() {
             platform_->set_animating(true);
             platform_->request_redraw();
         }
-        sync_window_bounds(snap);
+        if (need_sync) sync_window_bounds(snap);
     }
 }
 
@@ -3465,6 +3666,16 @@ void AppController::on_scroll(float delta_y) {
             apply_vol_val = next_v;
             wake_anim = true;
             changed = true;
+        } else if (state_.mode == IslandMode::Spotlight && !state_.spotlight_results.empty()) {
+            float max_sc = std::max(0.0f, state_.spotlight_max_scroll_y);
+            float prev = state_.spotlight_scroll_y;
+            float next = std::max(0.0f, std::min(max_sc, prev - delta_y));
+            if (std::fabs(next - prev) > 0.25f) {
+                state_.spotlight_scroll_y = next;
+                if (jump) state_.spotlight_visual_scroll_y = next;
+                else wake_anim = true;
+                changed = true;
+            }
         } else if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Settings &&
             state_.settings_tab == SettingsTab::Layout) {
             float max_sc = std::max(0.0f, state_.home_looks_max_scroll_y);
@@ -3651,9 +3862,21 @@ void AppController::on_files_dropped(const std::vector<std::string>& paths) {
 
 void AppController::on_key_char(const std::string& utf8_char) {
     bool changed = false;
+    bool spot_sync = false;
+    AppState snap;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (state_.recording_hotkey_id > 0 || state_.confirm_hotkey_open) return;
+        if (state_.spotlight_phase == SpotlightPhase::TopRetracting) {
+            enter_spotlight_mode_locked();
+            spot_sync = true;
+        }
+        if (state_.mode == IslandMode::Spotlight && state_.spotlight_phase == SpotlightPhase::SpotlightClosing) {
+            return;
+        }
+        bool was_spot_compact = (state_.mode == IslandMode::Spotlight &&
+                                 state_.spotlight_query.empty() &&
+                                 state_.spotlight_scope == SpotlightScope::All);
         if (std::string* target = active_text_target(state_)) {
             state_.text_input_explicit = true;
             state_.hover_collapse_delay = 0.0;
@@ -3664,15 +3887,32 @@ void AppController::on_key_char(const std::string& utf8_char) {
             if (target->size() < 256) {
                 *target += utf8_char;
                 changed = true;
-                if (state_.focused_text_field == 4) reset_caret_locked();
-                if (is_settings_field(state_.focused_text_field)) {
-                    settings_dirty_ = true;
-                }
-                if (state_.focused_text_field == 3) {
-                    weather_city_debounce_ = 1.5;
+                if (state_.mode == IslandMode::Spotlight) {
+                    if (was_spot_compact) state_.spotlight_panel_fade = 0.0f;
+                    reset_caret_locked();
+                    rebuild_spotlight_results_locked();
+                    recalc_targets_locked();
+                    spot_sync = true;
+                    snap = state_;
+                } else {
+                    if (state_.focused_text_field == 4) reset_caret_locked();
+                    if (is_settings_field(state_.focused_text_field)) {
+                        settings_dirty_ = true;
+                    }
+                    if (state_.focused_text_field == 3) {
+                        weather_city_debounce_ = 1.5;
+                    }
                 }
             }
         }
+    }
+    if (spot_sync) {
+        sync_window_bounds(snap);
+        if (platform_) {
+            platform_->set_animating(true);
+            platform_->request_redraw();
+        }
+        return;
     }
     if (changed && platform_) platform_->request_redraw();
 }
@@ -3686,6 +3926,10 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
     bool collapse = false;
     bool save_cfg = false;
     bool changed = false;
+    bool spot_sync = false;
+    bool exec_spotlight = false;
+    int exec_spotlight_idx = -1;
+    bool exec_spotlight_reveal = false;
     bool text_still_active = false;
     AppState snap;
 
@@ -3727,19 +3971,30 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
                         if (add.size() > avail) add.resize(avail);
                         *target += add;
                         changed = true;
-                        if (fid == 4) reset_caret_locked();
-                        if (fid == 3) {
-                            weather_city_debounce_ = 1.5;
-                        }
-                        if (is_settings_field(fid)) {
-                            save_cfg = true;
-                            settings_dirty_ = false;
+                        if (state_.mode == IslandMode::Spotlight) {
+                            reset_caret_locked();
+                            rebuild_spotlight_results_locked();
+                            recalc_targets_locked();
                             snap = state_;
+                        } else {
+                            if (fid == 4) reset_caret_locked();
+                            if (fid == 3) {
+                                weather_city_debounce_ = 1.5;
+                            }
+                            if (is_settings_field(fid)) {
+                                save_cfg = true;
+                                settings_dirty_ = false;
+                                snap = state_;
+                            }
                         }
                     }
                 }
             }
             if (save_cfg) save_settings(platform_->config_dir(), snap.settings);
+            if (snap.mode == IslandMode::Spotlight && changed) {
+                sync_window_bounds(snap);
+                platform_->set_animating(true);
+            }
             if (changed) platform_->request_redraw();
         }
         return;
@@ -3769,6 +4024,20 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
                 save_cfg = true;
                 settings_dirty_ = false;
                 changed = true;
+            } else if (state_.spotlight_phase == SpotlightPhase::TopRetracting) {
+                float cur_p = std::clamp(1.0f - state_.spotlight_phase_t / 0.13f, 0.15f, 0.95f);
+                state_.spotlight_phase = SpotlightPhase::TopReemerging;
+                state_.spotlight_phase_t = 0.0f;
+                state_.top_bubble_spring.snap(cur_p);
+                state_.top_bubble_spring.target = 1.0f;
+                state_.focused_text_field = 0;
+                state_.text_input_explicit = false;
+                collapse = true;
+                snap = state_;
+            } else if (state_.mode == IslandMode::Spotlight) {
+                begin_spotlight_close_locked();
+                collapse = true;
+                snap = state_;
             } else if (state_.focused_text_field != 0) {
                 state_.focused_text_field = 0;
                 state_.text_input_explicit = false;
@@ -3801,18 +4070,34 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
                     pop_utf8_char(*target);
                 }
                 changed = true;
-                if (state_.focused_text_field == 4) reset_caret_locked();
-                if (state_.focused_text_field == 3) {
-                    weather_city_debounce_ = 1.5;
-                }
-                if (is_settings_field(state_.focused_text_field)) {
-                    save_cfg = true;
-                    settings_dirty_ = false;
+                if (state_.mode == IslandMode::Spotlight) {
+                    reset_caret_locked();
+                    rebuild_spotlight_results_locked();
+                    recalc_targets_locked();
+                    spot_sync = true;
+                    snap = state_;
+                } else {
+                    if (state_.focused_text_field == 4) reset_caret_locked();
+                    if (state_.focused_text_field == 3) {
+                        weather_city_debounce_ = 1.5;
+                    }
+                    if (is_settings_field(state_.focused_text_field)) {
+                        save_cfg = true;
+                        settings_dirty_ = false;
+                    }
                 }
             }
         } else if (key_code == 2) { // Enter
             state_.text_select_all = false;
-            if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Piko) {
+            if (state_.mode == IslandMode::Spotlight) {
+                if (!state_.spotlight_results.empty()) {
+                    exec_spotlight = true;
+                    exec_spotlight_idx = std::max(
+                        0, std::min(static_cast<int>(state_.spotlight_results.size()) - 1,
+                                    state_.spotlight_selected_idx));
+                    exec_spotlight_reveal = cmd_or_ctrl;
+                }
+            } else if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Piko) {
                 send_chat = true;
             } else if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Tray &&
                        state_.tray.mode == TrayShareMode::Email && state_.focused_text_field == 10) {
@@ -3838,7 +4123,15 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
         } else if (key_code == 4) { // Tab
             state_.text_select_all = false;
             state_.text_input_explicit = true;
-            if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Settings) {
+            if (state_.mode == IslandMode::Spotlight) {
+                int next_sc = (static_cast<int>(state_.spotlight_scope) + 1) % 5;
+                state_.spotlight_scope = static_cast<SpotlightScope>(next_sc);
+                rebuild_spotlight_results_locked();
+                recalc_targets_locked();
+                spot_sync = true;
+                changed = true;
+                snap = state_;
+            } else if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Settings) {
                 if (state_.settings_tab == SettingsTab::PikoAI) {
                     if (state_.settings.ai_provider == AiProvider::Gemini) {
                         state_.focused_text_field = 1;
@@ -3859,7 +4152,27 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
                 changed = true;
             }
         } else if (key_code >= 7 && key_code <= 10) { // Up=7, Down=8, PageUp=9, PageDown=10
-            if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Piko &&
+            if (state_.mode == IslandMode::Spotlight && !state_.spotlight_results.empty()) {
+                int n = static_cast<int>(state_.spotlight_results.size());
+                int cur = state_.spotlight_selected_idx;
+                if (key_code == 7) cur = (cur > 0) ? (cur - 1) : (n - 1);
+                else if (key_code == 8) cur = (cur + 1 < n) ? (cur + 1) : 0;
+                else if (key_code == 9) cur = std::max(0, cur - 5);
+                else if (key_code == 10) cur = std::min(n - 1, cur + 5);
+                state_.spotlight_selected_idx = cur;
+                // Keep selected row visible in scroll viewport (row height = 54px, 6 rows visible)
+                float row_top = static_cast<float>(cur) * 54.0f;
+                float row_bot = row_top + 54.0f;
+                float vis_h = 6.0f * 54.0f;
+                if (row_top < state_.spotlight_scroll_y) {
+                    state_.spotlight_scroll_y = row_top;
+                } else if (row_bot > state_.spotlight_scroll_y + vis_h) {
+                    state_.spotlight_scroll_y = row_bot - vis_h;
+                }
+                state_.spotlight_scroll_y = std::max(0.0f, std::min(state_.spotlight_scroll_y, state_.spotlight_max_scroll_y));
+                state_.spotlight_visual_scroll_y = state_.spotlight_scroll_y;
+                changed = true;
+            } else if (state_.mode == IslandMode::Expanded && state_.active_tab == ExpandedTab::Piko &&
                 !state_.chat.messages.empty()) {
                 float delta = (key_code == 7) ? 36.0f : ((key_code == 8) ? -36.0f : ((key_code == 9) ? 140.0f : -140.0f));
                 float max_sc = std::max(0.0f, state_.chat.max_scroll_y);
@@ -3915,6 +4228,18 @@ void AppController::on_key_special(int key_code, bool cmd_or_ctrl) {
         HitRegion h{};
         h.action = HitAction::TraySendEmail;
         handle_hit_action(h);
+        return;
+    }
+    if (exec_spotlight) {
+        execute_spotlight_index(exec_spotlight_idx, exec_spotlight_reveal);
+        return;
+    }
+    if (spot_sync) {
+        sync_window_bounds(snap);
+        if (platform_) {
+            platform_->set_animating(true);
+            platform_->request_redraw();
+        }
         return;
     }
     if (collapse) {
@@ -3991,6 +4316,9 @@ void AppController::on_hotkey(HotkeyId id) {
         case HotkeyId::ToggleHide:
             toggle_hidden();
             break;
+        case HotkeyId::ToggleSpotlight:
+            toggle_spotlight();
+            break;
     }
 }
 
@@ -4063,7 +4391,7 @@ void AppController::on_media_update(const MediaInfo& info) {
                     state_.media.artwork_id = ++next_artwork_id_;
                     visual_changed = true;
                 }
-                if (state_.is_macos && info.is_browser) {
+                if (state_.is_macos && info.is_browser && info.duration_sec <= 0.0) {
                     state_.media.playing = prev_playing;
                 }
                 if (state_.media.control_needs_accessibility == prev_need_ax) {
@@ -4103,7 +4431,7 @@ void AppController::on_media_update(const MediaInfo& info) {
                               prev_perm_den != state_.media.permission_denied ||
                               prev_need_ax != state_.media.control_needs_accessibility ||
                               prev_ctrl_err != state_.media.control_error ||
-                                ((!state_.is_macos || !info.is_browser) &&
+                                ((!state_.is_macos || !info.is_browser || info.duration_sec > 0.0) &&
                                  (static_cast<int>(prev_dur) != static_cast<int>(state_.media.duration_sec) ||
                                   std::abs(static_cast<int>(prev_el_chk) - static_cast<int>(state_.media.elapsed_sec)) >= 2)));
         }
@@ -4132,6 +4460,8 @@ void AppController::toggle_expand(bool from_keyboard) {
     bool should_poll_gmail = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        state_.spotlight_phase = SpotlightPhase::None;
+        state_.top_bubble_spring.snap(1.0f);
         if (state_.mode == IslandMode::Expanded) {
             if (state_.show_language_onboarding) return;
             state_.calendar_adding_event = false;
@@ -4179,11 +4509,347 @@ void AppController::toggle_hidden() {
     }
 }
 
+void AppController::rebuild_spotlight_results_locked() {
+    state_.spotlight_results = build_spotlight_results(
+        state_.spotlight_query,
+        state_.spotlight_scope,
+        state_.settings.language,
+        state_.is_macos,
+        state_.apps,
+        spotlight_files_,
+        state_.clips,
+        28);
+    if (state_.spotlight_results.empty()) {
+        state_.spotlight_selected_idx = 0;
+    } else {
+        state_.spotlight_selected_idx = std::max(
+            0, std::min(state_.spotlight_selected_idx,
+                        static_cast<int>(state_.spotlight_results.size()) - 1));
+    }
+    state_.spotlight_scroll_y = 0.0f;
+    state_.spotlight_visual_scroll_y = 0.0f;
+}
+
+void AppController::refresh_spotlight_index(bool force) {
+    if (!platform_) return;
+    std::string home = platform_->home_dir();
+    if (home.empty()) return;
+    int64_t now_e = now_epoch();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (spotlight_scan_inflight_) return;
+        if (!force && !spotlight_files_.empty() && (now_e - last_spotlight_scan_epoch_) < 60) {
+            return;
+        }
+        spotlight_scan_inflight_ = true;
+        state_.spotlight_indexing = true;
+    }
+    auto alive = alive_;
+    std::thread([this, alive, home]() {
+        std::vector<std::string> roots = safe_spotlight_roots(home);
+        std::vector<SpotlightFileEntry> entries = scan_safe_user_files(home, 3500, 4);
+        if (!alive->load()) return;
+        bool redraw = false;
+        bool sync_b = false;
+        AppState snap;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            spotlight_scan_inflight_ = false;
+            state_.spotlight_indexing = false;
+            spotlight_roots_ = std::move(roots);
+            spotlight_files_ = std::move(entries);
+            last_spotlight_scan_epoch_ = now_epoch();
+            if (state_.mode == IslandMode::Spotlight &&
+                (!state_.spotlight_query.empty() || state_.spotlight_scope != SpotlightScope::All)) {
+                rebuild_spotlight_results_locked();
+                recalc_targets_locked();
+                redraw = true;
+                sync_b = true;
+                snap = state_;
+            }
+        }
+        if (sync_b) sync_window_bounds(snap);
+        if (redraw && platform_) platform_->wake_ui();
+    }).detach();
+}
+
+void AppController::enter_spotlight_mode_locked() {
+    set_mode_locked(IslandMode::Spotlight);
+    state_.focused_text_field = 11;
+    state_.text_input_explicit = true;
+    state_.text_select_all = false;
+    reset_caret_locked();
+    float tw = 682.0f, th = 52.0f, tr = 26.0f;
+    compute_target_geometry(state_, tw, th, tr);
+    state_.width_spring.snap(tw);
+    state_.height_spring.snap(th);
+    state_.radius_spring.snap(tr);
+    state_.spotlight_phase = SpotlightPhase::SpotlightOpen;
+    state_.spotlight_phase_t = 0.0f;
+    state_.spotlight_panel_fade = (state_.spotlight_query.empty() && state_.spotlight_scope == SpotlightScope::All) ? 0.0f : 1.0f;
+    state_.spotlight_bubble_spring.stiffness = 380.0f;
+    state_.spotlight_bubble_spring.damping = 27.0f;
+    state_.spotlight_bubble_spring.snap(0.0f);
+    state_.spotlight_bubble_spring.target = 1.0f;
+    for (int i = 0; i < 4; ++i) {
+        state_.spotlight_circle_springs[i].stiffness = 420.0f;
+        state_.spotlight_circle_springs[i].damping = 26.5f;
+        state_.spotlight_circle_springs[i].snap(0.0f);
+        state_.spotlight_circle_springs[i].target = 0.0f;
+    }
+}
+
+void AppController::begin_spotlight_close_locked() {
+    if (state_.mode != IslandMode::Spotlight) return;
+    state_.focused_text_field = 0;
+    state_.text_input_explicit = false;
+    state_.text_select_all = false;
+    state_.spotlight_phase = SpotlightPhase::SpotlightClosing;
+    state_.spotlight_phase_t = 0.0f;
+    state_.hovered = false;
+    state_.hovered_action = HitAction::None;
+    state_.hovered_param = 0;
+}
+
+void AppController::toggle_spotlight() {
+    flush_settings_if_dirty();
+    AppState snap;
+    bool opened = false;
+    bool need_sync = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (state_.show_language_onboarding) return;
+        if (state_.mode == IslandMode::Spotlight) {
+            if (state_.spotlight_phase == SpotlightPhase::SpotlightClosing) {
+                // Reverse mid-close seamlessly back into open liquid bloom
+                state_.spotlight_phase = SpotlightPhase::SpotlightOpen;
+                state_.spotlight_phase_t = 0.15f;
+                state_.spotlight_bubble_spring.target = 1.0f;
+                for (int i = 0; i < 4; ++i) state_.spotlight_circle_springs[i].target = 1.0f;
+                state_.focused_text_field = 11;
+                state_.text_input_explicit = true;
+                reset_caret_locked();
+                opened = true;
+            } else {
+                begin_spotlight_close_locked();
+                opened = false;
+            }
+            snap = state_;
+        } else if (state_.spotlight_phase == SpotlightPhase::TopRetracting) {
+            // Cancel opening mid-retract -> bubble top pill back down cleanly
+            float cur_p = std::clamp(1.0f - state_.spotlight_phase_t / 0.13f, 0.15f, 0.95f);
+            state_.spotlight_phase = SpotlightPhase::TopReemerging;
+            state_.spotlight_phase_t = 0.0f;
+            state_.top_bubble_spring.snap(cur_p);
+            state_.top_bubble_spring.target = 1.0f;
+            state_.focused_text_field = 0;
+            state_.text_input_explicit = false;
+            opened = false;
+            snap = state_;
+        } else {
+            state_.pre_spotlight_mode = (state_.mode == IslandMode::Tucked)
+                                            ? IslandMode::Tucked
+                                            : IslandMode::Idle;
+            state_.spotlight_query.clear();
+            state_.spotlight_scope = SpotlightScope::All;
+            state_.spotlight_results.clear();
+            state_.spotlight_selected_idx = 0;
+            state_.spotlight_scroll_y = 0.0f;
+            state_.spotlight_visual_scroll_y = 0.0f;
+            state_.spotlight_max_scroll_y = 0.0f;
+            if (state_.mode == IslandMode::Hidden || state_.mode == IslandMode::Tucked) {
+                enter_spotlight_mode_locked();
+                need_sync = true;
+            } else {
+                // Stage 1: Top Island retracts cleanly upward into top bezel, then Stage 2 blooms Spotlight!
+                state_.spotlight_phase = SpotlightPhase::TopRetracting;
+                state_.spotlight_phase_t = 0.0f;
+                state_.hovered = false;
+                state_.hover_spring.target = 0.0f;
+                state_.hovered_action = HitAction::None;
+                state_.hovered_param = 0;
+                state_.focused_text_field = 11;
+                state_.text_input_explicit = true;
+            }
+            opened = true;
+            snap = state_;
+        }
+    }
+    if (platform_) {
+        if (need_sync) sync_window_bounds(snap);
+        platform_->set_text_input_active(opened);
+        platform_->set_animating(true);
+        platform_->request_redraw();
+    }
+    if (opened) {
+        refresh_spotlight_index(false);
+    }
+}
+
+void AppController::execute_spotlight_index(int index, bool force_reveal) {
+    SpotlightResult chosen;
+    bool has_item = false;
+    std::vector<std::string> roots;
+    AppState snap;
+    bool do_send_ai = false;
+    bool do_capture = false;
+    bool do_check_upd = false;
+    bool do_mute_toggle = false;
+    bool next_muted = false;
+    bool do_lock = false;
+    bool do_launch_app = false;
+    bool do_open_file = false;
+    bool do_reveal_file = false;
+    bool do_open_url = false;
+    bool do_copy_text = false;
+    bool do_save_apps = false;
+    bool stay_expanded = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (index < 0 || index >= static_cast<int>(state_.spotlight_results.size())) return;
+        chosen = state_.spotlight_results[static_cast<size_t>(index)];
+        has_item = true;
+        roots = spotlight_roots_;
+        if (roots.empty() && platform_) {
+            roots = safe_spotlight_roots(platform_->home_dir());
+            spotlight_roots_ = roots;
+        }
+
+        auto close_to_idle = [&]() {
+            begin_spotlight_close_locked();
+        };
+
+        switch (chosen.kind) {
+            case SpotlightItemKind::App:
+                for (auto& a : state_.apps) {
+                    if (a.path == chosen.payload) {
+                        ++a.launch_count;
+                        a.last_used_epoch = now_epoch();
+                        do_save_apps = true;
+                        break;
+                    }
+                }
+                if (do_save_apps) sort_apps_vector(state_.apps);
+                do_launch_app = true;
+                close_to_idle();
+                break;
+            case SpotlightItemKind::Folder:
+            case SpotlightItemKind::File:
+                // Defense-in-depth: re-verify canonical path strictly stays inside safe user roots
+                if (is_path_within_safe_roots(chosen.payload, roots)) {
+                    if (force_reveal || chosen.is_risky_exec) {
+                        do_reveal_file = true;
+                    } else {
+                        do_open_file = true;
+                    }
+                }
+                close_to_idle();
+                break;
+            case SpotlightItemKind::Calculator:
+            case SpotlightItemKind::Clipboard:
+                do_copy_text = true;
+                close_to_idle();
+                break;
+            case SpotlightItemKind::WebSearch:
+                if (is_safe_http_url(chosen.payload)) {
+                    do_open_url = true;
+                }
+                close_to_idle();
+                break;
+            case SpotlightItemKind::AskPikoAi:
+                state_.spotlight_phase = SpotlightPhase::None;
+                state_.top_bubble_spring.snap(1.0f);
+                state_.active_tab = ExpandedTab::Piko;
+                state_.chat.input = chosen.payload;
+                set_mode_locked(IslandMode::Expanded);
+                state_.opened_by_keyboard = true;
+                stay_expanded = true;
+                do_send_ai = true;
+                break;
+            case SpotlightItemKind::Action:
+                if (chosen.payload.rfind("timer:", 0) == 0) {
+                    int mins = std::max(1, std::min(180, std::atoi(chosen.payload.c_str() + 6)));
+                    state_.focus.total_sec = mins * 60;
+                    state_.focus.remaining_sec = mins * 60;
+                    state_.focus.running = true;
+                    state_.focus.completed = false;
+                    state_.clock_stopwatch_mode = false;
+                    update_focus_done_at_locked();
+                    close_to_idle();
+                } else if (chosen.payload == "stopwatch") {
+                    state_.stopwatch.running = !state_.stopwatch.running;
+                    if (state_.stopwatch.running) state_.clock_stopwatch_mode = true;
+                    close_to_idle();
+                } else if (chosen.payload == "mute") {
+                    state_.system_muted = !state_.system_muted;
+                    state_.volume_spring.target = state_.system_muted ? 0.0f : state_.system_volume;
+                    next_muted = state_.system_muted;
+                    do_mute_toggle = true;
+                    close_to_idle();
+                } else if (chosen.payload == "lock") {
+                    do_lock = true;
+                    close_to_idle();
+                } else if (chosen.payload == "check_updates") {
+                    state_.spotlight_phase = SpotlightPhase::None;
+                    state_.top_bubble_spring.snap(1.0f);
+                    state_.active_tab = ExpandedTab::Settings;
+                    state_.settings_tab = SettingsTab::General;
+                    set_mode_locked(IslandMode::Expanded);
+                    state_.opened_by_keyboard = true;
+                    stay_expanded = true;
+                    do_check_upd = true;
+                } else if (chosen.payload == "capture_screen") {
+                    state_.spotlight_phase = SpotlightPhase::None;
+                    state_.top_bubble_spring.snap(1.0f);
+                    set_mode_locked(IslandMode::Idle);
+                    do_capture = true;
+                } else if (chosen.payload.rfind("tab:", 0) == 0) {
+                    state_.spotlight_phase = SpotlightPhase::None;
+                    state_.top_bubble_spring.snap(1.0f);
+                    std::string tn = chosen.payload.substr(4);
+                    if (tn == "mail") state_.active_tab = ExpandedTab::Mail;
+                    else if (tn == "music") state_.active_tab = ExpandedTab::Music;
+                    else if (tn == "weather") state_.active_tab = ExpandedTab::Weather;
+                    else if (tn == "calendar") state_.active_tab = ExpandedTab::Calendar;
+                    else if (tn == "tray") state_.active_tab = ExpandedTab::Tray;
+                    else if (tn == "settings") state_.active_tab = ExpandedTab::Settings;
+                    set_mode_locked(IslandMode::Expanded);
+                    state_.opened_by_keyboard = true;
+                    stay_expanded = true;
+                } else {
+                    close_to_idle();
+                }
+                break;
+        }
+        snap = state_;
+    }
+
+    if (!has_item || !platform_) return;
+    if (do_save_apps) save_apps(platform_->config_dir(), snap.apps);
+    platform_->set_text_input_active(stay_expanded && do_send_ai);
+    if (stay_expanded || do_capture) sync_window_bounds(snap);
+    platform_->set_animating(true);
+    platform_->request_redraw();
+
+    if (do_launch_app) platform_->launch_application(chosen.payload);
+    else if (do_open_file) platform_->open_file_safely(chosen.payload);
+    else if (do_reveal_file) platform_->reveal_file(chosen.payload);
+    else if (do_copy_text) platform_->set_clipboard_text(chosen.payload);
+    else if (do_open_url) platform_->open_url(chosen.payload);
+    else if (do_mute_toggle) platform_->set_system_mute(next_muted);
+    else if (do_lock) platform_->lock_screen();
+    else if (do_send_ai) send_chat_request();
+    else if (do_check_upd) check_for_updates(true);
+    else if (do_capture) start_screen_qa_capture(Point{-10000.0f, -10000.0f}, true);
+}
+
 void AppController::open_settings() {
     flush_settings_if_dirty();
     AppState snap;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        state_.spotlight_phase = SpotlightPhase::None;
+        state_.top_bubble_spring.snap(1.0f);
         refresh_hotkey_status_locked();
         state_.active_tab = ExpandedTab::Settings;
         set_mode_locked(IslandMode::Expanded);
@@ -4431,12 +5097,32 @@ void AppController::refresh_gmail() {
     });
 }
 
-void AppController::check_for_updates() {
+void AppController::check_for_updates(bool manual) {
     if (!platform_) return;
+    bool offline_bail = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (!state_.is_online || update_check_inflight_) return;
-        update_check_inflight_ = true;
+        if (update_check_inflight_) return;
+        if (!state_.is_online) {
+            if (manual) {
+                state_.update.check_state = UpdateCheckState::Offline;
+                offline_bail = true;
+            } else {
+                return;
+            }
+        } else {
+            update_check_inflight_ = true;
+            if (manual) {
+                state_.update.check_state = UpdateCheckState::Checking;
+            }
+        }
+    }
+    if (offline_bail) {
+        platform_->request_redraw();
+        return;
+    }
+    if (manual) {
+        platform_->request_redraw();
     }
     auto alive = alive_;
     std::map<std::string, std::string> headers = {
@@ -4446,9 +5132,10 @@ void AppController::check_for_updates() {
     platform_->http_get_async(
         "https://api.github.com/repos/PNGus2450/Piko-Island/releases/latest",
         headers,
-        [this, alive](HttpResponse resp) {
+        [this, alive, manual](HttpResponse resp) {
             if (!alive->load()) return;
             bool pop_alert = false;
+            bool play_manual_chime = false;
             AppState snap;
             {
                 std::lock_guard<std::mutex> lock(mu_);
@@ -4456,9 +5143,11 @@ void AppController::check_for_updates() {
                 if (resp.status == 200 && !resp.body.empty()) {
                     UpdateInfo info;
                     if (parse_github_latest_release(resp.body, kAppVersion, info)) {
+                        info.check_state = UpdateCheckState::UpdateAvailable;
                         state_.update = info;
                         bool already_alerted = (last_alerted_update_tag_ == info.version_tag);
-                        if (!already_alerted &&
+                        if (!manual &&
+                            !already_alerted &&
                             !state_.settings.quiet_mode &&
                             !state_.hidden_by_game &&
                             !state_.show_language_onboarding &&
@@ -4475,8 +5164,23 @@ void AppController::check_for_updates() {
                             set_mode_locked(IslandMode::UpdateAlert);
                             pop_alert = true;
                             snap = state_;
+                        } else if (manual && !state_.settings.quiet_mode) {
+                            play_manual_chime = true;
+                        }
+                    } else {
+                        Json j;
+                        if (Json::parse(resp.body, j) && j.is_object()) {
+                            state_.update.available = false;
+                            state_.update.version_tag.clear();
+                            state_.update.release_title.clear();
+                            state_.update.release_url.clear();
+                            state_.update.check_state = UpdateCheckState::UpToDate;
+                        } else if (manual) {
+                            state_.update.check_state = UpdateCheckState::Error;
                         }
                     }
+                } else if (manual) {
+                    state_.update.check_state = state_.is_online ? UpdateCheckState::Error : UpdateCheckState::Offline;
                 }
             }
             if (pop_alert) {
@@ -4486,6 +5190,9 @@ void AppController::check_for_updates() {
                     platform_->set_animating(true);
                     platform_->request_redraw();
                 }
+            } else if (platform_) {
+                if (play_manual_chime) platform_->play_sound(SoundKind::Done);
+                platform_->wake_ui();
             }
         });
 }
@@ -4724,6 +5431,11 @@ void AppController::handle_hit_action(const HitRegion& hit) {
     bool do_capture = false;
     bool do_send_chat = false;
     bool do_test_ai = false;
+    bool do_check_updates = false;
+    bool do_open_spotlight = false;
+    bool do_exec_spotlight = false;
+    int exec_spotlight_idx = -1;
+    bool exec_spotlight_reveal = false;
     bool do_refresh_gmail = false;
     bool do_refresh_apps = false;
     bool do_pick_app = false;
@@ -5030,38 +5742,7 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                 }
                 break;
             case HitAction::MediaSeekBack:
-                if (state_.media.active) {
-                    has_seek_delta = true;
-                    seek_delta_sec = -10.0;
-                    state_.media.elapsed_sec = std::max(0.0, state_.media.elapsed_sec - 10.0);
-                    if (state_.media.duration_sec > 1.0) {
-                        state_.music_thumb_spring.target = std::max(0.0f, std::min(1.0f, static_cast<float>(state_.media.elapsed_sec / state_.media.duration_sec)));
-                    }
-                    state_.media.control_error.clear();
-                    media_seek_lock_ttl_ = 1.6;
-                    media_cmd_refresh_ttl_ = 1.8;
-                    need_anim = true;
-                    need_redraw = true;
-                }
-                break;
             case HitAction::MediaSeekForward:
-                if (state_.media.active) {
-                    has_seek_delta = true;
-                    seek_delta_sec = 10.0;
-                    double next_pos = state_.media.elapsed_sec + 10.0;
-                    if (state_.media.duration_sec > 0.0) {
-                        next_pos = std::min(state_.media.duration_sec, next_pos);
-                    }
-                    state_.media.elapsed_sec = next_pos;
-                    if (state_.media.duration_sec > 1.0) {
-                        state_.music_thumb_spring.target = std::max(0.0f, std::min(1.0f, static_cast<float>(state_.media.elapsed_sec / state_.media.duration_sec)));
-                    }
-                    state_.media.control_error.clear();
-                    media_seek_lock_ttl_ = 1.6;
-                    media_cmd_refresh_ttl_ = 1.8;
-                    need_anim = true;
-                    need_redraw = true;
-                }
                 break;
             case HitAction::MediaSeekTo:
                 if (state_.media.active && state_.media.duration_sec > 1.0) {
@@ -5584,6 +6265,14 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                 set_mode_locked(state_.pre_update_alert_mode == IslandMode::Tucked ? IslandMode::Tucked : IslandMode::Idle);
                 need_sync = true; need_anim = true; need_redraw = true;
                 break;
+            case HitAction::CheckForUpdates:
+                do_check_updates = true;
+                break;
+            case HitAction::OpenUpdateRelease:
+                open_url_str = is_safe_http_url(state_.update.release_url)
+                                   ? state_.update.release_url
+                                   : "https://github.com/PNGus2450/Piko-Island/releases/latest";
+                break;
             case HitAction::NewMailUrl:
                 open_url_str = "https://mail.google.com/mail/?view=cm&fs=1";
                 if (!state_.mail.account_email.empty()) {
@@ -5689,6 +6378,12 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                         set_login = true;
                         login_val = state_.settings.launch_at_login;
                         break;
+                    case 7:
+                        state_.settings.show_spotlight_button = !state_.settings.show_spotlight_button;
+                        recalc_targets_locked();
+                        need_sync = true;
+                        need_anim = true;
+                        break;
                     default: break;
                 }
                 need_save = true; need_redraw = true;
@@ -5743,7 +6438,7 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                 need_redraw = true;
                 break;
             case HitAction::StartRecordHotkey:
-                if (hit.param >= 1 && hit.param <= 5) {
+                if (hit.param >= 1 && hit.param <= kHotkeyCount) {
                     state_.confirm_hotkey_open = false;
                     state_.recording_hotkey_id = (state_.recording_hotkey_id == hit.param) ? 0 : hit.param;
                     need_text = true;
@@ -5753,7 +6448,7 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                 }
                 break;
             case HitAction::ConfirmHotkeyYes:
-                if (state_.confirm_hotkey_open && state_.confirm_hotkey_id >= 1 && state_.confirm_hotkey_id <= 5) {
+                if (state_.confirm_hotkey_open && state_.confirm_hotkey_id >= 1 && state_.confirm_hotkey_id <= kHotkeyCount) {
                     state_.settings.hotkeys[state_.confirm_hotkey_id - 1] = state_.confirm_hotkey_binding;
                     state_.confirm_hotkey_open = false;
                     state_.confirm_hotkey_id = 0;
@@ -5922,6 +6617,47 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                 state_.text_input_explicit = true;
                 need_text = true; need_text_val = true; need_redraw = true;
                 break;
+            case HitAction::OpenSpotlight:
+                do_open_spotlight = true;
+                break;
+            case HitAction::SpotlightSelectScope: {
+                bool was_compact = (state_.spotlight_query.empty() && state_.spotlight_scope == SpotlightScope::All);
+                int sc_i = std::max(0, std::min(4, hit.param));
+                SpotlightScope target_sc = static_cast<SpotlightScope>(sc_i);
+                if (state_.spotlight_query.empty() && state_.spotlight_scope == target_sc &&
+                    target_sc != SpotlightScope::All) {
+                    state_.spotlight_scope = SpotlightScope::All;
+                } else {
+                    state_.spotlight_scope = target_sc;
+                }
+                if (was_compact && state_.spotlight_scope != SpotlightScope::All) {
+                    state_.spotlight_panel_fade = 0.0f;
+                }
+                state_.spotlight_selected_idx = 0;
+                rebuild_spotlight_results_locked();
+                recalc_targets_locked();
+                reset_caret_locked();
+                need_sync = true; need_anim = true; need_redraw = true;
+                break;
+            }
+            case HitAction::SpotlightClearQuery:
+                state_.spotlight_query.clear();
+                state_.spotlight_selected_idx = 0;
+                rebuild_spotlight_results_locked();
+                recalc_targets_locked();
+                reset_caret_locked();
+                need_sync = true; need_anim = true; need_redraw = true;
+                break;
+            case HitAction::SpotlightSelectItem:
+                do_exec_spotlight = true;
+                exec_spotlight_idx = hit.param;
+                exec_spotlight_reveal = false;
+                break;
+            case HitAction::SpotlightRevealItem:
+                do_exec_spotlight = true;
+                exec_spotlight_idx = hit.param;
+                exec_spotlight_reveal = true;
+                break;
         }
         snap = state_;
         if (need_save_chats) {
@@ -5932,9 +6668,12 @@ void AppController::handle_hit_action(const HitRegion& hit) {
     }
 
     if (do_quit && platform_) { platform_->request_quit(); return; }
+    if (do_open_spotlight) { toggle_spotlight(); return; }
+    if (do_exec_spotlight) { execute_spotlight_index(exec_spotlight_idx, exec_spotlight_reveal); return; }
     if (do_capture) { start_screen_qa_capture(Point{-10000.0f, -10000.0f}); return; }
     if (do_send_chat) { send_chat_request(); return; }
     if (do_test_ai) { test_ai_settings(); return; }
+    if (do_check_updates) { check_for_updates(true); return; }
 
     if (need_save && platform_) save_settings(platform_->config_dir(), snap.settings);
     if (need_save_events && platform_) save_events(platform_->config_dir(), snap.events);

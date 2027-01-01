@@ -1,6 +1,8 @@
 #import <ApplicationServices/ApplicationServices.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <Carbon/Carbon.h>
 #import <Cocoa/Cocoa.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreServices/CoreServices.h>
 #import <IOKit/hidsystem/ev_keymap.h>
 #import <Network/Network.h>
@@ -8,6 +10,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <UserNotifications/UserNotifications.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
@@ -24,6 +27,7 @@
 #include "../../core/ipc.hpp"
 #include "../../core/json.hpp"
 #include "../../core/platform.hpp"
+#include "../../core/spotlight.hpp"
 #include "../../core/ui_draw.hpp"
 
 #include <algorithm>
@@ -186,6 +190,24 @@ CGPathRef create_local_rounded_rect_path(CGRect r, CGFloat tl, CGFloat tr, CGFlo
     return path;
 }
 
+void add_flipped_rounded_rect(
+    CGMutablePathRef dst,
+    CGFloat view_h,
+    CGFloat x,
+    CGFloat y,
+    CGFloat w,
+    CGFloat h,
+    CGFloat tl,
+    CGFloat tr,
+    CGFloat br,
+    CGFloat bl) {
+    if (w < 1.0 || h < 1.0) return;
+    CGFloat my = view_h - (y + h);
+    CGPathRef sub = create_local_rounded_rect_path(CGRectMake(x, my, w, h), bl, br, tr, tl);
+    CGPathAddPath(dst, nullptr, sub);
+    CGPathRelease(sub);
+}
+
 CGColorRef make_cg_color(const Color& c) {
     return CGColorCreateSRGB(c.r, c.g, c.b, c.a);
 }
@@ -297,26 +319,99 @@ CGImageRef render_surface(
 std::string run_ns_applescript(const std::string& script, std::string* out_err = nullptr, bool* out_ok = nullptr) {
     if (out_err) out_err->clear();
     if (out_ok) *out_ok = false;
-    static std::mutex script_mu;
-    std::lock_guard<std::mutex> lock(script_mu);
     @autoreleasepool {
-        NSString* src = [NSString stringWithUTF8String:script.c_str()];
-        if (!src) return "";
-        NSAppleScript* as = [[NSAppleScript alloc] initWithSource:src];
-        if (!as) return "";
-        NSDictionary* err_info = nil;
-        NSAppleEventDescriptor* res = [as executeAndReturnError:&err_info];
-        if (err_info) {
-            if (out_err) {
-                NSString* msg = err_info[NSAppleScriptErrorBriefMessage] ?: err_info[NSAppleScriptErrorMessage];
-                if (msg) *out_err = msg.UTF8String;
+        NSTask* task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        task.arguments = @[@"-"];
+        NSPipe* in_pipe = [NSPipe pipe];
+        NSPipe* out_pipe = [NSPipe pipe];
+        NSPipe* err_pipe = [NSPipe pipe];
+        task.standardInput = in_pipe;
+        task.standardOutput = out_pipe;
+        task.standardError = err_pipe;
+
+        dispatch_semaphore_t done_sem = dispatch_semaphore_create(0);
+        task.terminationHandler = ^(NSTask* _Nonnull) {
+            dispatch_semaphore_signal(done_sem);
+        };
+
+        NSError* launch_err = nil;
+        if (![task launchAndReturnError:&launch_err]) {
+            if (out_err && launch_err && launch_err.localizedDescription) {
+                *out_err = launch_err.localizedDescription.UTF8String;
+            }
+            return "";
+        }
+
+        @try {
+            NSData* script_data = [NSData dataWithBytes:script.data() length:script.size()];
+            [in_pipe.fileHandleForWriting writeData:script_data];
+            [in_pipe.fileHandleForWriting closeFile];
+        } @catch (...) {
+        }
+
+        __block NSData* out_data = nil;
+        __block NSData* err_data = nil;
+        dispatch_group_t io_grp = dispatch_group_create();
+        dispatch_queue_t io_q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        dispatch_group_async(io_grp, io_q, ^{
+            @autoreleasepool {
+                @try {
+                    out_data = [out_pipe.fileHandleForReading readDataToEndOfFile];
+                } @catch (...) {
+                }
+            }
+        });
+        dispatch_group_async(io_grp, io_q, ^{
+            @autoreleasepool {
+                @try {
+                    err_data = [err_pipe.fileHandleForReading readDataToEndOfFile];
+                } @catch (...) {
+                }
+            }
+        });
+
+        long waited = dispatch_semaphore_wait(
+            done_sem, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(1800 * NSEC_PER_MSEC)));
+        if (waited != 0) {
+            if (task.isRunning) {
+                [task terminate];
+                dispatch_semaphore_wait(
+                    done_sem, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(250 * NSEC_PER_MSEC)));
+                if (task.isRunning) {
+                    kill(task.processIdentifier, SIGKILL);
+                }
+            }
+            if (out_err) *out_err = "AppleScript timed out";
+            dispatch_group_wait(io_grp, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(150 * NSEC_PER_MSEC)));
+            return "";
+        }
+        dispatch_group_wait(io_grp, dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(250 * NSEC_PER_MSEC)));
+
+        if (task.terminationStatus != 0) {
+            if (out_err && err_data && err_data.length > 0) {
+                out_err->assign(static_cast<const char*>(err_data.bytes), err_data.length);
             }
             return "";
         }
         if (out_ok) *out_ok = true;
-        if (!res || !res.stringValue) return "";
-        return std::string(res.stringValue.UTF8String);
+        if (!out_data || out_data.length == 0) return "";
+        std::string res(static_cast<const char*>(out_data.bytes), out_data.length);
+        while (!res.empty() && (res.back() == '\n' || res.back() == '\r')) res.pop_back();
+        return res;
     }
+}
+
+double parse_double_locale_safe(const std::string& raw) {
+    if (raw.empty()) return 0.0;
+    std::string norm = raw;
+    for (char& ch : norm) {
+        if (ch == ',') ch = '.';
+    }
+    char* endp = nullptr;
+    double v = std::strtod(norm.c_str(), &endp);
+    if (endp == norm.c_str() || !std::isfinite(v)) return 0.0;
+    return v;
 }
 
 std::vector<std::string> split_tab_fields(const std::string& line) {
@@ -456,6 +551,7 @@ public:
         }
 
         net_queue_ = dispatch_queue_create("com.pikoisland.netmonitor", DISPATCH_QUEUE_SERIAL);
+        mr_queue_ = dispatch_queue_create("com.pikoisland.mediaremote", DISPATCH_QUEUE_SERIAL);
         path_monitor_ = nw_path_monitor_create();
         nw_path_monitor_set_queue(path_monitor_, net_queue_);
         nw_path_monitor_set_update_handler(path_monitor_, ^(nw_path_t path) {
@@ -554,13 +650,13 @@ public:
     }
 
     void register_hotkeys() {
-        HotkeyBinding defaults[5];
+        HotkeyBinding defaults[kHotkeyCount];
         update_hotkeys(defaults);
     }
 
-    void update_hotkeys(const HotkeyBinding bindings[5]) override {
+    void update_hotkeys(const HotkeyBinding bindings[kHotkeyCount]) override {
         Settings tmp_s;
-        for (int i = 0; i < 5; ++i) tmp_s.hotkeys[i] = bindings[i];
+        for (int i = 0; i < kHotkeyCount; ++i) tmp_s.hotkeys[i] = bindings[i];
         auto apply = ^{
             if (!event_handler_ref_) {
                 EventTypeSpec spec;
@@ -572,7 +668,7 @@ public:
                 UnregisterEventHotKey(ref);
             }
             hotkey_refs_.clear();
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < kHotkeyCount; ++i) {
                 int id = i + 1;
                 HotkeyBinding b = effective_hotkey_binding(tmp_s, id, true);
                 UInt32 vk = kVK_Space;
@@ -674,34 +770,107 @@ public:
         });
     }
 
+    static AudioDeviceID default_output_audio_device() {
+        AudioDeviceID dev = kAudioObjectUnknown;
+        UInt32 sz = sizeof(dev);
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, nullptr, &sz, &dev) != noErr) {
+            return kAudioObjectUnknown;
+        }
+        return dev;
+    }
+
     bool get_system_volume(float& out_level, bool& out_muted) override {
-        bool ok = false;
-        std::string res = run_ns_applescript(
-            "set v to get volume settings\n"
-            "return (output volume of v as string) & \"\t\" & (output muted of v as string)",
-            nullptr, &ok);
-        if (!ok || res.empty()) return false;
-        auto cols = split_tab_fields(res);
-        if (cols.size() < 2) return false;
-        int pct = std::atoi(cols[0].c_str());
-        out_level = std::max(0.0f, std::min(1.0f, static_cast<float>(pct) / 100.0f));
-        out_muted = (cols[1] == "true" || cols[1] == "1");
+        AudioDeviceID dev = default_output_audio_device();
+        if (dev == kAudioObjectUnknown) return false;
+
+        Float32 vol = 0.0f;
+        UInt32 vsz = sizeof(vol);
+        AudioObjectPropertyAddress vaddr = {
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        bool got_vol = false;
+        if (AudioObjectHasProperty(dev, &vaddr) &&
+            AudioObjectGetPropertyData(dev, &vaddr, 0, nullptr, &vsz, &vol) == noErr) {
+            got_vol = true;
+        } else {
+            AudioObjectPropertyAddress saddr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectHasProperty(dev, &saddr) &&
+                AudioObjectGetPropertyData(dev, &saddr, 0, nullptr, &vsz, &vol) == noErr) {
+                got_vol = true;
+            }
+        }
+        if (!got_vol) return false;
+
+        UInt32 muted = 0;
+        UInt32 msz = sizeof(muted);
+        AudioObjectPropertyAddress maddr = {
+            kAudioDevicePropertyMute,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        if (AudioObjectHasProperty(dev, &maddr)) {
+            AudioObjectGetPropertyData(dev, &maddr, 0, nullptr, &msz, &muted);
+        }
+        out_level = std::max(0.0f, std::min(1.0f, static_cast<float>(vol)));
+        out_muted = (muted != 0);
         return true;
     }
 
     void set_system_volume(float level) override {
-        int pct = std::max(0, std::min(100, static_cast<int>(std::lround(level * 100.0f))));
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            std::string sc = "set volume output volume " + std::to_string(pct);
-            if (pct > 0) sc += "\nset volume output muted false";
-            run_ns_applescript(sc);
-        });
+        Float32 cl = static_cast<Float32>(std::max(0.0f, std::min(1.0f, level)));
+        AudioDeviceID dev = default_output_audio_device();
+        if (dev == kAudioObjectUnknown) return;
+
+        AudioObjectPropertyAddress vaddr = {
+            kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        Boolean settable = FALSE;
+        if (AudioObjectHasProperty(dev, &vaddr) &&
+            AudioObjectIsPropertySettable(dev, &vaddr, &settable) == noErr && settable) {
+            AudioObjectSetPropertyData(dev, &vaddr, 0, nullptr, sizeof(cl), &cl);
+        } else {
+            AudioObjectPropertyAddress saddr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            if (AudioObjectHasProperty(dev, &saddr) &&
+                AudioObjectIsPropertySettable(dev, &saddr, &settable) == noErr && settable) {
+                AudioObjectSetPropertyData(dev, &saddr, 0, nullptr, sizeof(cl), &cl);
+            }
+        }
+        if (cl > 0.005f) {
+            set_system_mute(false);
+        }
     }
 
     void set_system_mute(bool muted) override {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            run_ns_applescript(muted ? "set volume output muted true" : "set volume output muted false");
-        });
+        AudioDeviceID dev = default_output_audio_device();
+        if (dev == kAudioObjectUnknown) return;
+        UInt32 val = muted ? 1u : 0u;
+        AudioObjectPropertyAddress maddr = {
+            kAudioDevicePropertyMute,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        Boolean settable = FALSE;
+        if (AudioObjectHasProperty(dev, &maddr) &&
+            AudioObjectIsPropertySettable(dev, &maddr, &settable) == noErr && settable) {
+            AudioObjectSetPropertyData(dev, &maddr, 0, nullptr, sizeof(val), &val);
+        }
     }
 
     bool poll_hwinfo_stats(HardwareStats& out) override {
@@ -743,17 +912,204 @@ public:
     }
 
     bool media_control_trusted() const override {
-        return AXIsProcessTrusted() && CGPreflightPostEventAccess();
+        return AXIsProcessTrusted();
     }
 
     void request_media_control_permission() override {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(450 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
             NSDictionary* opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
             AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
             CGRequestPostEventAccess();
             NSURL* u = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
             if (u) [[NSWorkspace sharedWorkspace] openURL:u];
         });
+    }
+
+    struct MediaRemoteApi {
+        using GetNowPlayingInfoFn = void (*)(dispatch_queue_t, void (^)(CFDictionaryRef));
+        using GetIsPlayingFn = void (*)(dispatch_queue_t, void (^)(Boolean));
+        using GetNowPlayingClientFn = void (*)(dispatch_queue_t, void (^)(void*));
+        using ClientGetStrFn = CFStringRef (*)(void*);
+        using SendCommandFn = Boolean (*)(uint32_t, CFDictionaryRef);
+        using SetElapsedTimeFn = void (*)(double);
+
+        void* handle = nullptr;
+        GetNowPlayingInfoFn get_info = nullptr;
+        GetIsPlayingFn get_is_playing = nullptr;
+        GetNowPlayingClientFn get_client = nullptr;
+        ClientGetStrFn client_bundle_id = nullptr;
+        ClientGetStrFn client_display_name = nullptr;
+        SendCommandFn send_command = nullptr;
+        SetElapsedTimeFn set_elapsed = nullptr;
+
+        static const MediaRemoteApi& shared() {
+            static MediaRemoteApi api = []() {
+                MediaRemoteApi a;
+                a.handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY);
+                if (a.handle) {
+                    a.get_info = reinterpret_cast<GetNowPlayingInfoFn>(dlsym(a.handle, "MRMediaRemoteGetNowPlayingInfo"));
+                    a.get_is_playing = reinterpret_cast<GetIsPlayingFn>(dlsym(a.handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying"));
+                    a.get_client = reinterpret_cast<GetNowPlayingClientFn>(dlsym(a.handle, "MRMediaRemoteGetNowPlayingClient"));
+                    a.client_bundle_id = reinterpret_cast<ClientGetStrFn>(dlsym(a.handle, "MRNowPlayingClientGetBundleIdentifier"));
+                    a.client_display_name = reinterpret_cast<ClientGetStrFn>(dlsym(a.handle, "MRNowPlayingClientGetDisplayName"));
+                    a.send_command = reinterpret_cast<SendCommandFn>(dlsym(a.handle, "MRMediaRemoteSendCommand"));
+                    a.set_elapsed = reinterpret_cast<SetElapsedTimeFn>(dlsym(a.handle, "MRMediaRemoteSetElapsedTime"));
+                }
+                return a;
+            }();
+            return api;
+        }
+    };
+
+    bool query_mediaremote_now_playing(MediaInfo& out, std::string& out_player, std::string& out_bid) {
+        const auto& mr = MediaRemoteApi::shared();
+        if (!mr.get_info || !mr_queue_) return false;
+
+        CFTimeInterval now_t = CACurrentMediaTime();
+        if (mr_fail_count_.load() >= 2 && now_t < mr_next_probe_ts_.load()) {
+            return false;
+        }
+
+        __block NSDictionary* info_dict = nil;
+        __block bool is_playing_flag = false;
+        __block bool has_playing_flag = false;
+        __block NSString* client_name_ns = nil;
+        __block NSString* client_bid_ns = nil;
+
+        dispatch_semaphore_t sem_info = dispatch_semaphore_create(0);
+        mr.get_info(mr_queue_, ^(CFDictionaryRef info) {
+            @autoreleasepool {
+                if (info) {
+                    info_dict = [(__bridge NSDictionary*)info copy];
+                }
+            }
+            dispatch_semaphore_signal(sem_info);
+        });
+        if (dispatch_semaphore_wait(sem_info, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) != 0 ||
+            !info_dict || info_dict.count == 0) {
+            int fails = mr_fail_count_.fetch_add(1) + 1;
+            if (fails >= 2) mr_next_probe_ts_.store(now_t + 60.0);
+            return false;
+        }
+
+        id raw_title = info_dict[@"kMRMediaRemoteNowPlayingInfoTitle"];
+        if (![raw_title isKindOfClass:[NSString class]] || [(NSString*)raw_title length] == 0) {
+            return false;
+        }
+        mr_fail_count_.store(0);
+
+        if (mr.get_is_playing) {
+            dispatch_semaphore_t sem_play = dispatch_semaphore_create(0);
+            mr.get_is_playing(mr_queue_, ^(Boolean playing) {
+                is_playing_flag = (playing != 0);
+                has_playing_flag = true;
+                dispatch_semaphore_signal(sem_play);
+            });
+            dispatch_semaphore_wait(sem_play, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC));
+        }
+
+        if (mr.get_client && (mr.client_bundle_id || mr.client_display_name)) {
+            dispatch_semaphore_t sem_cli = dispatch_semaphore_create(0);
+            mr.get_client(mr_queue_, ^(void* client) {
+                @autoreleasepool {
+                    if (client) {
+                        if (mr.client_bundle_id) {
+                            CFStringRef b = mr.client_bundle_id(client);
+                            if (b) client_bid_ns = [(__bridge NSString*)b copy];
+                        }
+                        if (mr.client_display_name) {
+                            CFStringRef n = mr.client_display_name(client);
+                            if (n) client_name_ns = [(__bridge NSString*)n copy];
+                        }
+                    }
+                }
+                dispatch_semaphore_signal(sem_cli);
+            });
+            dispatch_semaphore_wait(sem_cli, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC));
+        }
+
+        std::string client_name = (client_name_ns && client_name_ns.length > 0)
+                                      ? sanitize_single_line(client_name_ns.UTF8String, false)
+                                      : "";
+        std::string client_bid = (client_bid_ns && client_bid_ns.length > 0)
+                                     ? sanitize_single_line(client_bid_ns.UTF8String, false)
+                                     : "";
+
+        MediaInfo m;
+        m.active = true;
+        m.is_browser = false;
+        m.title = sanitize_single_line([(NSString*)raw_title UTF8String], false);
+
+        id raw_artist = info_dict[@"kMRMediaRemoteNowPlayingInfoArtist"];
+        if ([raw_artist isKindOfClass:[NSString class]]) {
+            m.artist = sanitize_single_line([(NSString*)raw_artist UTF8String], false);
+        }
+        if (m.artist.empty()) {
+            id raw_album = info_dict[@"kMRMediaRemoteNowPlayingInfoAlbum"];
+            if ([raw_album isKindOfClass:[NSString class]]) {
+                m.artist = sanitize_single_line([(NSString*)raw_album UTF8String], false);
+            }
+        }
+
+        id raw_rate = info_dict[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
+        double rate = [raw_rate isKindOfClass:[NSNumber class]] ? [(NSNumber*)raw_rate doubleValue] : -1.0;
+        if (has_playing_flag) {
+            m.playing = is_playing_flag;
+        } else if (rate >= 0.0) {
+            m.playing = (rate > 0.01);
+        } else {
+            m.playing = true;
+        }
+
+        id raw_dur = info_dict[@"kMRMediaRemoteNowPlayingInfoDuration"];
+        if ([raw_dur isKindOfClass:[NSNumber class]]) {
+            double d = [(NSNumber*)raw_dur doubleValue];
+            if (std::isfinite(d) && d > 0.0) m.duration_sec = d;
+        }
+
+        id raw_el = info_dict[@"kMRMediaRemoteNowPlayingInfoElapsedTime"];
+        double el = [raw_el isKindOfClass:[NSNumber class]] ? [(NSNumber*)raw_el doubleValue] : 0.0;
+        if (!std::isfinite(el) || el < 0.0) el = 0.0;
+        id raw_ts = info_dict[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
+        double eff_rate = (rate > 0.01) ? rate : (m.playing ? 1.0 : 0.0);
+        if (m.playing && eff_rate > 0.01 && [raw_ts isKindOfClass:[NSDate class]]) {
+            double delta = [[NSDate date] timeIntervalSinceDate:(NSDate*)raw_ts];
+            if (std::isfinite(delta) && delta > 0.0 && delta < 36000.0) {
+                el += delta * eff_rate;
+            }
+        }
+        if (m.duration_sec > 0.0 && el > m.duration_sec) el = m.duration_sec;
+        m.elapsed_sec = el;
+
+        id raw_art = info_dict[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
+        if ([raw_art isKindOfClass:[NSData class]]) {
+            NSData* ad = (NSData*)raw_art;
+            if (ad.length > 64 && ad.length < 4 * 1024 * 1024) {
+                m.artwork_bytes = std::make_shared<std::vector<uint8_t>>(
+                    static_cast<const uint8_t*>(ad.bytes),
+                    static_cast<const uint8_t*>(ad.bytes) + ad.length);
+            }
+        }
+
+        m.player = client_name.empty() ? "Now Playing" : client_name;
+        out = std::move(m);
+        out_player = out.player;
+        out_bid = client_bid;
+        return true;
+    }
+
+    static std::string browser_app_name_for_bid(const std::string& bid, bool& out_is_webkit) {
+        out_is_webkit = false;
+        if (bid == "com.apple.Safari") { out_is_webkit = true; return "Safari"; }
+        if (bid == "com.kagi.kagimacOS") { out_is_webkit = true; return "Orion"; }
+        if (bid == "com.brave.Browser") return "Brave Browser";
+        if (bid == "company.thebrowser.Browser") return "Arc";
+        if (bid == "com.microsoft.edgemac") return "Microsoft Edge";
+        if (bid == "com.operasoftware.Opera") return "Opera";
+        if (bid == "com.operasoftware.OperaGX") return "Opera GX";
+        if (bid == "com.vivaldi.Vivaldi") return "Vivaldi";
+        return "Google Chrome";
     }
 
     void media_command(
@@ -768,10 +1124,38 @@ public:
         }
         std::string cmd_copy = cmd;
         int nx_key = NX_KEYTYPE_PLAY;
-        if (cmd_copy == "next") nx_key = NX_KEYTYPE_FAST;
-        else if (cmd_copy == "prev") nx_key = NX_KEYTYPE_REWIND;
+        uint32_t mr_cmd = 2; // kMRTogglePlayPause
+        if (cmd_copy == "next") {
+            nx_key = NX_KEYTYPE_NEXT;
+            mr_cmd = 4; // kMRNextTrack
+        } else if (cmd_copy == "prev") {
+            nx_key = NX_KEYTYPE_PREVIOUS;
+            mr_cmd = 5; // kMRPreviousTrack
+        }
 
-        if (bid == "com.spotify.client" || bid == "com.apple.Music") {
+        // Tier 1: Native macOS MediaRemote.framework (works identically to Control Center on macOS 12..15.3)
+        if (mr_working_.load()) {
+            const auto& mr = MediaRemoteApi::shared();
+            if (mr.send_command) {
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    Boolean ok = mr.send_command(mr_cmd, nullptr);
+                    if (ok) {
+                        if (cb) cb(true, "");
+                        return;
+                    }
+                    if (media_control_trusted()) {
+                        post_nx_media_key(nx_key);
+                        if (cb) cb(true, "");
+                    } else {
+                        if (cb) cb(false, "NO_ACCESSIBILITY");
+                    }
+                });
+                return;
+            }
+        }
+
+        // Tier 2a: Direct AppleScript for native desktop players (Spotify, Apple Music, VLC)
+        if (bid == "com.spotify.client" || bid == "com.apple.Music" || bid == "org.videolan.vlc") {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 NSString* ns_bid = [NSString stringWithUTF8String:bid.c_str()];
                 NSArray<NSRunningApplication*>* running = [NSRunningApplication runningApplicationsWithBundleIdentifier:ns_bid];
@@ -780,8 +1164,14 @@ public:
                     NSAppleEventDescriptor* ae = [NSAppleEventDescriptor descriptorWithBundleIdentifier:ns_bid];
                     auth = AEDeterminePermissionToAutomateTarget(ae.aeDesc, typeWildCard, typeWildCard, true);
                     if (auth == noErr) {
-                        std::string app_name = (bid == "com.apple.Music") ? "Music" : "Spotify";
-                        std::string verb = (cmd_copy == "prev") ? "previous track" : (cmd_copy == "next" ? "next track" : "playpause");
+                        std::string app_name = (bid == "com.apple.Music") ? "Music"
+                                               : (bid == "org.videolan.vlc" ? "VLC" : "Spotify");
+                        std::string verb;
+                        if (bid == "org.videolan.vlc") {
+                            verb = (cmd_copy == "prev") ? "previous" : (cmd_copy == "next" ? "next" : "play");
+                        } else {
+                            verb = (cmd_copy == "prev") ? "previous track" : (cmd_copy == "next" ? "next track" : "playpause");
+                        }
                         bool ok_as = false;
                         std::string aerr;
                         run_ns_applescript("tell application \"" + app_name + "\" to " + verb, &aerr, &ok_as);
@@ -801,6 +1191,7 @@ public:
             return;
         }
 
+        // Tier 2b + Tier 3: Browser JS control (when enabled) + kCGHIDEventTap hardware media key fallback
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             bool tried_js_ok = false;
             std::string js_res;
@@ -820,10 +1211,12 @@ public:
                             js = "(function(){var b=document.querySelector('.ytp-prev-button,.previous-button,[data-testid=control-button-skip-back],.skipControl__previous,#navigation-button-up button');if(b){b.click();return 'OK';}return '';})()";
                         }
 
+                        bool is_webkit = false;
+                        std::string app = browser_app_name_for_bid(bid, is_webkit);
                         std::string s;
-                        if (bid == "com.apple.Safari") {
+                        if (is_webkit) {
                             s =
-                                "tell application \"Safari\"\n"
+                                "tell application \"" + app + "\"\n"
                                 "  if (count of windows) is 0 then return \"\"\n"
                                 "  set t to current tab of front window\n"
                                 "  set tu to URL of t\n"
@@ -845,10 +1238,6 @@ public:
                                 "  return \"\"\n"
                                 "end tell";
                         } else {
-                            std::string app = "Google Chrome";
-                            if (bid == "com.brave.Browser") app = "Brave Browser";
-                            else if (bid == "company.thebrowser.Browser") app = "Arc";
-                            else if (bid == "com.microsoft.edgemac") app = "Microsoft Edge";
                             s =
                                 "tell application \"" + app + "\"\n"
                                 "  if (count of windows) is 0 then return \"\"\n"
@@ -890,7 +1279,7 @@ public:
                 post_nx_media_key(nx_key);
                 if (cb) cb(true, "");
             } else {
-                if (cb) cb(false, "NO_PERMISSION_BROWSER");
+                if (cb) cb(false, "NO_ACCESSIBILITY");
             }
         });
     }
@@ -914,33 +1303,89 @@ public:
         std::function<void(bool ok, std::string err)> cb) {
         std::string target_player;
         std::string bid;
+        double known_elapsed = 0.0;
+        double known_duration = 0.0;
         {
             std::lock_guard<std::mutex> lock(media_mu_);
             target_player = last_player_;
             bid = last_bundle_id_;
+            known_elapsed = last_mr_elapsed_;
+            known_duration = last_mr_duration_;
         }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            // Tier 1: Direct MediaRemote scrubbing (macOS 12..15.3)
+            if (mr_working_.load()) {
+                const auto& mr = MediaRemoteApi::shared();
+                if (mr.set_elapsed) {
+                    double target_pos = is_delta ? std::max(0.0, known_elapsed + val) : std::max(0.0, val);
+                    if (known_duration > 0.0 && target_pos > known_duration) target_pos = known_duration;
+                    mr.set_elapsed(target_pos);
+                    {
+                        std::lock_guard<std::mutex> lock(media_mu_);
+                        last_mr_elapsed_ = target_pos;
+                    }
+                    if (cb) cb(true, "");
+                    return;
+                }
+            }
+
+            // Locale-safe rational seconds expression (works on tr_TR / de_DE / en_US)
+            long long tenths = static_cast<long long>(std::llround(val * 10.0));
+            std::string num_expr = "(" + std::to_string(tenths) + " / 10)";
             char num_buf[64];
             std::snprintf(num_buf, sizeof(num_buf), "%.3f", val);
             std::string num_s(num_buf);
 
-            if (bid == "com.spotify.client" || bid == "com.apple.Music") {
-                std::string app_name = (bid == "com.apple.Music") ? "Music" : "Spotify";
+            if (bid == "com.spotify.client" || bid == "com.apple.Music" || bid == "org.videolan.vlc") {
+                NSString* ns_bid = [NSString stringWithUTF8String:bid.c_str()];
+                NSAppleEventDescriptor* ae = [NSAppleEventDescriptor descriptorWithBundleIdentifier:ns_bid];
+                AEDeterminePermissionToAutomateTarget(ae.aeDesc, typeWildCard, typeWildCard, true);
+
+                std::string app_name = (bid == "com.apple.Music") ? "Music"
+                                       : (bid == "org.videolan.vlc" ? "VLC" : "Spotify");
                 std::string script;
-                if (is_delta) {
+                if (bid == "org.videolan.vlc") {
+                    if (is_delta) {
+                        script =
+                            "tell application \"VLC\"\n"
+                            "  set p to current time\n"
+                            "  set np to p + " + num_expr + "\n"
+                            "  if np < 0 then set np to 0\n"
+                            "  set current time to np\n"
+                            "end tell";
+                    } else {
+                        script = "tell application \"VLC\" to set current time to " + num_expr;
+                    }
+                } else if (is_delta) {
                     script =
                         "tell application \"" + app_name + "\"\n"
                         "  set p to player position\n"
-                        "  set np to p + (" + num_s + ")\n"
+                        "  set np to p + " + num_expr + "\n"
                         "  if np < 0 then set np to 0\n"
                         "  set player position to np\n"
                         "end tell";
                 } else {
-                    script = "tell application \"" + app_name + "\" to set player position to " + num_s;
+                    script = "tell application \"" + app_name + "\" to set player position to " + num_expr;
                 }
                 bool ok_as = false;
                 std::string aerr;
                 run_ns_applescript(script, &aerr, &ok_as);
+                if (ok_as) {
+                    std::lock_guard<std::mutex> lock(media_mu_);
+                    if (dnc_media_.active && dnc_bid_ == bid) {
+                        double now_el = dnc_media_.elapsed_sec;
+                        if (dnc_media_.playing) {
+                            double dt = CACurrentMediaTime() - dnc_ts_;
+                            if (dt > 0.0 && dt < 36000.0) now_el += dt;
+                        }
+                        double next_el = is_delta ? std::max(0.0, now_el + val) : std::max(0.0, val);
+                        if (dnc_media_.duration_sec > 0.0 && next_el > dnc_media_.duration_sec) {
+                            next_el = dnc_media_.duration_sec;
+                        }
+                        dnc_media_.elapsed_sec = next_el;
+                        dnc_ts_ = CACurrentMediaTime();
+                    }
+                }
                 if (cb) cb(ok_as, ok_as ? "" : (aerr.empty() ? "Seek failed." : aerr));
                 return;
             }
@@ -957,28 +1402,54 @@ public:
                          "var v=es.find(function(x){return !x.paused&&x.readyState>0;})||es.find(function(x){return x.readyState>0;})||es[0];"
                          "if(v){v.currentTime=" + num_s + ";return 'OK';}return '';})()";
                 }
+                bool is_webkit = false;
+                std::string app = browser_app_name_for_bid(bid, is_webkit);
                 std::string s;
-                if (bid == "com.apple.Safari") {
+                if (is_webkit) {
                     s =
-                        "tell application \"Safari\"\n"
+                        "tell application \"" + app + "\"\n"
                         "  if (count of windows) is 0 then return \"\"\n"
                         "  set t to current tab of front window\n"
-                        "  set r to do JavaScript \"" + js + "\" in t\n"
-                        "  if r is missing value then return \"\"\n"
-                        "  return r as string\n"
+                        "  set tu to URL of t\n"
+                        "  if (tu contains \"youtube.com\") or (tu contains \"music.youtube.com\") or (tu contains \"open.spotify.com\") or (tu contains \"soundcloud.com\") then\n"
+                        "    set r to do JavaScript \"" + js + "\" in t\n"
+                        "    if r is missing value then return \"\"\n"
+                        "    return r as string\n"
+                        "  end if\n"
+                        "  repeat with w in windows\n"
+                        "    repeat with tb in tabs of w\n"
+                        "      set u to URL of tb\n"
+                        "      if (u contains \"music.youtube.com\") or (u contains \"youtube.com/watch\") or (u contains \"youtube.com/shorts\") or (u contains \"open.spotify.com\") or (u contains \"soundcloud.com\") then\n"
+                        "        set r to do JavaScript \"" + js + "\" in tb\n"
+                        "        if r is missing value then return \"\"\n"
+                        "        return r as string\n"
+                        "      end if\n"
+                        "    end repeat\n"
+                        "  end repeat\n"
+                        "  return \"\"\n"
                         "end tell";
                 } else {
-                    std::string app = "Google Chrome";
-                    if (bid == "com.brave.Browser") app = "Brave Browser";
-                    else if (bid == "company.thebrowser.Browser") app = "Arc";
-                    else if (bid == "com.microsoft.edgemac") app = "Microsoft Edge";
                     s =
                         "tell application \"" + app + "\"\n"
                         "  if (count of windows) is 0 then return \"\"\n"
                         "  set t to active tab of front window\n"
-                        "  set r to execute t javascript \"" + js + "\"\n"
-                        "  if r is missing value then return \"\"\n"
-                        "  return r as string\n"
+                        "  set tu to URL of t\n"
+                        "  if (tu contains \"youtube.com\") or (tu contains \"music.youtube.com\") or (tu contains \"open.spotify.com\") or (tu contains \"soundcloud.com\") then\n"
+                        "    set r to execute t javascript \"" + js + "\"\n"
+                        "    if r is missing value then return \"\"\n"
+                        "    return r as string\n"
+                        "  end if\n"
+                        "  repeat with w in windows\n"
+                        "    repeat with tb in tabs of w\n"
+                        "      set u to URL of tb\n"
+                        "      if (u contains \"music.youtube.com\") or (u contains \"youtube.com/watch\") or (u contains \"youtube.com/shorts\") or (u contains \"open.spotify.com\") or (u contains \"soundcloud.com\") then\n"
+                        "        set r to execute tb javascript \"" + js + "\"\n"
+                        "        if r is missing value then return \"\"\n"
+                        "        return r as string\n"
+                        "      end if\n"
+                        "    end repeat\n"
+                        "  end repeat\n"
+                        "  return \"\"\n"
                         "end tell";
                 }
                 bool ok_as = false;
@@ -996,6 +1467,25 @@ public:
     void query_media_async(bool request_permission, std::function<void(MediaInfo)> cb) override {
         if (media_query_inflight_.exchange(true)) return;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            // Tier 1: Native macOS MediaRemote.framework (identical to Control Center Now Playing on macOS 12..15.3)
+            MediaInfo mr_info;
+            std::string mr_player;
+            std::string mr_bid;
+            if (query_mediaremote_now_playing(mr_info, mr_player, mr_bid)) {
+                mr_working_.store(true);
+                {
+                    std::lock_guard<std::mutex> lock(media_mu_);
+                    last_player_ = mr_player;
+                    last_bundle_id_ = mr_bid;
+                    last_mr_elapsed_ = mr_info.elapsed_sec;
+                    last_mr_duration_ = mr_info.duration_sec;
+                }
+                media_query_inflight_.store(false);
+                cb(std::move(mr_info));
+                return;
+            }
+            mr_working_.store(false);
+
             MediaInfo result;
             std::string win_player;
             std::string win_bid;
@@ -1019,15 +1509,33 @@ public:
             static constexpr PlayerSpec kPlayers[] = {
                 {"com.spotify.client", "Spotify", true},
                 {"com.apple.Music", "Music", true},
+                {"org.videolan.vlc", "VLC", true},
                 {"com.google.Chrome", "Google Chrome", false},
                 {"com.brave.Browser", "Brave Browser", false},
                 {"company.thebrowser.Browser", "Arc", false},
                 {"com.microsoft.edgemac", "Microsoft Edge", false},
+                {"com.operasoftware.Opera", "Opera", false},
+                {"com.operasoftware.OperaGX", "Opera GX", false},
+                {"com.vivaldi.Vivaldi", "Vivaldi", false},
                 {"com.apple.Safari", "Safari", false},
+                {"com.kagi.kagimacOS", "Orion", false},
             };
 
             std::string first_need_perm;
             bool first_denied = false;
+
+            const std::string browser_meta_js =
+                "(function(){var es=Array.prototype.slice.call(document.querySelectorAll('video,audio'));"
+                "var v=es.find(function(x){return !x.paused&&x.readyState>0;})||es.find(function(x){return x.readyState>0;})||es[0];"
+                "var st=v?(v.paused?'0':'1'):'';"
+                "var ct=(v&&isFinite(v.currentTime))?Math.floor(v.currentTime):0;"
+                "var du=(v&&isFinite(v.duration)&&v.duration>0)?Math.floor(v.duration):0;"
+                "var T=String.fromCharCode(9),N=String.fromCharCode(10),R=String.fromCharCode(13);"
+                "var cl=function(x){return x?String(x).split(T).join(' ').split(N).join(' ').split(R).join(' ').trim():'';};"
+                "var md=(navigator.mediaSession&&navigator.mediaSession.metadata)?navigator.mediaSession.metadata:null;"
+                "var mt=md?cl(md.title):'';"
+                "var ma=md?cl(md.artist):'';"
+                "return st+T+ct+T+du+T+mt+T+ma;})()";
 
             for (const auto& sp : kPlayers) {
                 NSString* ns_bid = [NSString stringWithUTF8String:sp.bid];
@@ -1050,24 +1558,74 @@ public:
                     if (std::string(sp.bid) == "com.spotify.client") {
                         script =
                             "tell application \"Spotify\"\n"
-                            "  set st to player state as string\n"
-                            "  if st is \"stopped\" then return \"STOPPED\"\n"
-                            "  set nm to name of current track\n"
-                            "  set ar to artist of current track\n"
-                            "  set du to duration of current track\n"
-                            "  set po to player position\n"
-                            "  set au to artwork url of current track\n"
+                            "  if player state is playing then\n"
+                            "    set st to \"playing\"\n"
+                            "  else if player state is paused then\n"
+                            "    set st to \"paused\"\n"
+                            "  else\n"
+                            "    return \"STOPPED\"\n"
+                            "  end if\n"
+                            "  set nm to \"\"\n"
+                            "  set ar to \"\"\n"
+                            "  set du to 0\n"
+                            "  set po to 0\n"
+                            "  set au to \"\"\n"
+                            "  try\n"
+                            "    set nm to name of current track\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set ar to artist of current track\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set du to duration of current track\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set po to player position\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set au to artwork url of current track\n"
+                            "    if au is missing value then set au to \"\"\n"
+                            "  end try\n"
                             "  return st & \"\t\" & nm & \"\t\" & ar & \"\t\" & (du as string) & \"\t\" & (po as string) & \"\t\" & au\n"
+                            "end tell";
+                    } else if (std::string(sp.bid) == "org.videolan.vlc") {
+                        script =
+                            "tell application \"VLC\"\n"
+                            "  set nm to name of current item\n"
+                            "  if nm is missing value or nm is \"\" then return \"STOPPED\"\n"
+                            "  set pl to playing\n"
+                            "  set st to \"paused\"\n"
+                            "  if pl then set st to \"playing\"\n"
+                            "  set du to duration of current item\n"
+                            "  set po to current time\n"
+                            "  return st & \"\t\" & nm & \"\t\t\" & (du as string) & \"\t\" & (po as string)\n"
                             "end tell";
                     } else {
                         script =
                             "tell application \"Music\"\n"
-                            "  set st to player state as string\n"
-                            "  if st is \"stopped\" then return \"STOPPED\"\n"
-                            "  set nm to name of current track\n"
-                            "  set ar to artist of current track\n"
-                            "  set du to duration of current track\n"
-                            "  set po to player position\n"
+                            "  if player state is playing then\n"
+                            "    set st to \"playing\"\n"
+                            "  else if player state is paused then\n"
+                            "    set st to \"paused\"\n"
+                            "  else\n"
+                            "    return \"STOPPED\"\n"
+                            "  end if\n"
+                            "  set nm to \"\"\n"
+                            "  set ar to \"\"\n"
+                            "  set du to 0\n"
+                            "  set po to 0\n"
+                            "  try\n"
+                            "    set nm to name of current track\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set ar to artist of current track\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set du to duration of current track\n"
+                            "  end try\n"
+                            "  try\n"
+                            "    set po to player position\n"
+                            "  end try\n"
                             "  return st & \"\t\" & nm & \"\t\" & ar & \"\t\" & (du as string) & \"\t\" & (po as string)\n"
                             "end tell";
                     }
@@ -1085,11 +1643,17 @@ public:
                         if (cols.size() >= 6 && !cols[5].empty()) {
                             m.artwork_url = cols[5];
                         }
-                        double raw_dur = std::atof(cols[3].c_str());
+                        double raw_dur = parse_double_locale_safe(cols[3]);
                         m.duration_sec = (std::string(sp.bid) == "com.spotify.client" && raw_dur > 600.0)
                                              ? (raw_dur / 1000.0)
                                              : raw_dur;
-                        m.elapsed_sec = std::max(0.0, std::atof(cols[4].c_str()));
+                        m.elapsed_sec = std::max(0.0, parse_double_locale_safe(cols[4]));
+                        if (m.duration_sec > 0.0 && m.elapsed_sec > m.duration_sec) {
+                            m.elapsed_sec = m.duration_sec;
+                        }
+                        if (std::string(sp.bid) == "com.spotify.client" || std::string(sp.bid) == "com.apple.Music") {
+                            record_dnc_media(m, sp.bid);
+                        }
                         if (m.playing) {
                             result = std::move(m);
                             win_player = sp.name;
@@ -1103,41 +1667,62 @@ public:
                         }
                     }
                 } else {
+                    bool is_webkit = false;
+                    std::string app_str = browser_app_name_for_bid(sp.bid, is_webkit);
                     std::string script;
-                    if (std::string(sp.bid) == "com.apple.Safari") {
+                    if (is_webkit) {
                         script =
-                            "tell application \"Safari\"\n"
+                            "tell application \"" + app_str + "\"\n"
                             "  if (count of windows) is 0 then return \"\"\n"
                             "  set t to current tab of front window\n"
                             "  set tu to URL of t\n"
                             "  if (tu contains \"youtube.com\") or (tu contains \"music.youtube.com\") or (tu contains \"open.spotify.com\") or (tu contains \"soundcloud.com\") then\n"
-                            "    return \"1\t\" & (name of t) & \"\t\" & tu\n"
+                            "    set meta to \"\"\n"
+                            "    try\n"
+                            "      set r to do JavaScript \"" + browser_meta_js + "\" in t\n"
+                            "      if r is not missing value then set meta to (r as string)\n"
+                            "    end try\n"
+                            "    return \"1\t\" & (name of t) & \"\t\" & tu & \"\t\" & meta\n"
                             "  end if\n"
                             "  repeat with w in windows\n"
                             "    repeat with tb in tabs of w\n"
                             "      set u to URL of tb\n"
                             "      if (u contains \"music.youtube.com\") or (u contains \"open.spotify.com\") or (u contains \"youtube.com/watch\") or (u contains \"youtube.com/shorts\") or (u contains \"soundcloud.com\") then\n"
-                            "        return \"0\t\" & (name of tb) & \"\t\" & u\n"
+                            "        set meta to \"\"\n"
+                            "        try\n"
+                            "          set r to do JavaScript \"" + browser_meta_js + "\" in tb\n"
+                            "          if r is not missing value then set meta to (r as string)\n"
+                            "        end try\n"
+                            "        return \"0\t\" & (name of tb) & \"\t\" & u & \"\t\" & meta\n"
                             "      end if\n"
                             "    end repeat\n"
                             "  end repeat\n"
                             "  return \"\"\n"
                             "end tell";
                     } else {
-                        std::string app_str = sp.name;
                         script =
                             "tell application \"" + app_str + "\"\n"
                             "  if (count of windows) is 0 then return \"\"\n"
                             "  set t to active tab of front window\n"
                             "  set tu to URL of t\n"
                             "  if (tu contains \"youtube.com\") or (tu contains \"music.youtube.com\") or (tu contains \"open.spotify.com\") or (tu contains \"soundcloud.com\") then\n"
-                            "    return \"1\t\" & (title of t) & \"\t\" & tu\n"
+                            "    set meta to \"\"\n"
+                            "    try\n"
+                            "      set r to execute t javascript \"" + browser_meta_js + "\"\n"
+                            "      if r is not missing value then set meta to (r as string)\n"
+                            "    end try\n"
+                            "    return \"1\t\" & (title of t) & \"\t\" & tu & \"\t\" & meta\n"
                             "  end if\n"
                             "  repeat with w in windows\n"
                             "    repeat with tb in tabs of w\n"
                             "      set u to URL of tb\n"
                             "      if (u contains \"music.youtube.com\") or (u contains \"open.spotify.com\") or (u contains \"youtube.com/watch\") or (u contains \"youtube.com/shorts\") or (u contains \"soundcloud.com\") then\n"
-                            "        return \"0\t\" & (title of tb) & \"\t\" & u\n"
+                            "        set meta to \"\"\n"
+                            "        try\n"
+                            "          set r to execute tb javascript \"" + browser_meta_js + "\"\n"
+                            "          if r is not missing value then set meta to (r as string)\n"
+                            "        end try\n"
+                            "        return \"0\t\" & (title of tb) & \"\t\" & u & \"\t\" & meta\n"
                             "      end if\n"
                             "    end repeat\n"
                             "  end repeat\n"
@@ -1151,6 +1736,17 @@ public:
                         bool is_active_tab = (cols[0] == "1");
                         MediaInfo bm;
                         if (parse_browser_media_tab(sp.name, cols[1], cols[2], bm)) {
+                            if (cols.size() >= 6 && !cols[3].empty()) {
+                                bm.playing = (cols[3] == "1");
+                                double ct = std::max(0.0, std::atof(cols[4].c_str()));
+                                double du = std::max(0.0, std::atof(cols[5].c_str()));
+                                if (du > 0.0) {
+                                    bm.duration_sec = du;
+                                    bm.elapsed_sec = std::min(du, ct);
+                                }
+                                if (cols.size() >= 7 && !cols[6].empty()) bm.title = cols[6];
+                                if (cols.size() >= 8 && !cols[7].empty()) bm.artist = cols[7];
+                            }
                             if (is_active_tab && !has_active_browser) {
                                 active_browser = std::move(bm);
                                 has_active_browser = true;
@@ -1167,8 +1763,40 @@ public:
                 }
             }
 
+            // Preserve live Spotify / Apple Music state received via NSDistributedNotificationCenter
+            // even when macOS Automation permission has not yet been granted (prevents 1s disappearance!)
+            MediaInfo dnc_copy;
+            std::string dnc_bid_copy;
+            double dnc_ts_copy = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(media_mu_);
+                dnc_copy = dnc_media_;
+                dnc_bid_copy = dnc_bid_;
+                dnc_ts_copy = dnc_ts_;
+            }
+            if (dnc_copy.active && !dnc_bid_copy.empty()) {
+                NSString* ns_dbid = [NSString stringWithUTF8String:dnc_bid_copy.c_str()];
+                NSArray<NSRunningApplication*>* dapps = [NSRunningApplication runningApplicationsWithBundleIdentifier:ns_dbid];
+                if (!dapps || dapps.count == 0) {
+                    clear_dnc_media();
+                    dnc_copy.active = false;
+                } else if (dnc_copy.playing) {
+                    double dt = CACurrentMediaTime() - dnc_ts_copy;
+                    if (dt > 0.0 && dt < 36000.0) {
+                        dnc_copy.elapsed_sec += dt;
+                        if (dnc_copy.duration_sec > 0.0 && dnc_copy.elapsed_sec > dnc_copy.duration_sec) {
+                            dnc_copy.elapsed_sec = dnc_copy.duration_sec;
+                        }
+                    }
+                }
+            }
+
             if (!result.active) {
-                if (has_active_browser) {
+                if (dnc_copy.active && dnc_copy.playing) {
+                    result = std::move(dnc_copy);
+                    win_player = result.player;
+                    win_bid = dnc_bid_copy;
+                } else if (has_active_browser && active_browser.playing) {
                     result = std::move(active_browser);
                     win_player = active_browser_player;
                     win_bid = active_browser_bid;
@@ -1176,6 +1804,14 @@ public:
                     result = std::move(paused_desktop);
                     win_player = paused_desktop_player;
                     win_bid = paused_desktop_bid;
+                } else if (dnc_copy.active) {
+                    result = std::move(dnc_copy);
+                    win_player = result.player;
+                    win_bid = dnc_bid_copy;
+                } else if (has_active_browser) {
+                    result = std::move(active_browser);
+                    win_player = active_browser_player;
+                    win_bid = active_browser_bid;
                 } else if (has_bg_browser) {
                     result = std::move(bg_browser);
                     win_player = bg_browser_player;
@@ -1902,6 +2538,51 @@ public:
         });
     }
 
+    void open_file_safely(const std::string& path) override {
+        if (path.empty() || path[0] != '/') return;
+        for (unsigned char ch : path) {
+            if (ch < 0x20 || ch == 0x7F) return;
+        }
+        NSString* ns = [NSString stringWithUTF8String:path.c_str()];
+        if (!ns) return;
+        NSDictionary* attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:ns error:nil];
+        if (!attrs || [[attrs objectForKey:NSFileType] isEqualToString:NSFileTypeSymbolicLink]) return;
+        NSString* ext_ns = [[ns pathExtension] lowercaseString];
+        if (ext_ns.length > 0) {
+            std::string ext = std::string(".") + [ext_ns UTF8String];
+            if (is_risky_executable_extension(ext)) {
+                reveal_file(path);
+                return;
+            }
+        }
+        NSURL* u = [NSURL fileURLWithPath:ns];
+        if (!u) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSWorkspace sharedWorkspace] openURL:u];
+        });
+    }
+
+    void lock_screen() override {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            using SacLockFn = void (*)();
+            static SacLockFn lock_fn = []() -> SacLockFn {
+                void* h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY);
+                return h ? reinterpret_cast<SacLockFn>(dlsym(h, "SACLockScreenImmediate")) : nullptr;
+            }();
+            if (lock_fn) {
+                lock_fn();
+                return;
+            }
+            @try {
+                NSTask* task = [[NSTask alloc] init];
+                task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/pmset"];
+                task.arguments = @[@"displaysleepnow"];
+                [task launchAndReturnError:nil];
+            } @catch (...) {
+            }
+        });
+    }
+
     bool is_fullscreen_app_active() override {
         __block bool fs = false;
         auto check = ^{
@@ -2105,13 +2786,33 @@ public:
 
     bool hotkey_bound(HotkeyId id) const override {
         int idx = static_cast<int>(id);
-        return (idx >= 1 && idx <= 5) ? hotkey_ok_[idx] : false;
+        return (idx >= 1 && idx <= kHotkeyCount) ? hotkey_ok_[idx] : false;
     }
 
     void set_last_player(const std::string& p, const std::string& bid) {
         std::lock_guard<std::mutex> lock(media_mu_);
         last_player_ = p;
         last_bundle_id_ = bid;
+    }
+
+    void record_dnc_media(const MediaInfo& m, const std::string& bid) {
+        std::lock_guard<std::mutex> lock(media_mu_);
+        if (m.active && !m.title.empty()) {
+            dnc_media_ = m;
+            dnc_bid_ = bid;
+            dnc_ts_ = CACurrentMediaTime();
+        } else if (dnc_bid_ == bid) {
+            dnc_media_ = MediaInfo{};
+            dnc_bid_.clear();
+            dnc_ts_ = 0.0;
+        }
+    }
+
+    void clear_dnc_media() {
+        std::lock_guard<std::mutex> lock(media_mu_);
+        dnc_media_ = MediaInfo{};
+        dnc_bid_.clear();
+        dnc_ts_ = 0.0;
     }
 
     bool is_picking_file() const { return picking_file_.load(); }
@@ -2132,7 +2833,7 @@ public:
         CGFloat ly = pf.size.height - (sp.y - pf.origin.y);
         NSPoint lp = NSMakePoint(lx, ly);
         NSRect hit = [view_ effectiveHitRect];
-        if (is_drag && view_.activePillRect.size.height <= 64.0) {
+        if (is_drag && view_.activePillRect.size.height <= 46.0) {
             hit = NSInsetRect(hit, -8.0, -4.0);
         }
         BOOL inside = NSPointInRect(lp, hit);
@@ -2161,17 +2862,18 @@ private:
         dispatch_async(dispatch_get_main_queue(), ^{
             auto send_evt = ^(bool down) {
                 NSInteger data1 = (static_cast<NSInteger>(nx_key) << 16) | ((down ? 0xa : 0xb) << 8);
+                NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
                 NSEvent* ev = [NSEvent otherEventWithType:NSEventTypeSystemDefined
                                                  location:NSZeroPoint
                                             modifierFlags:(down ? 0xa00 : 0xb00)
-                                                timestamp:0
+                                                timestamp:ts
                                              windowNumber:0
                                                   context:nil
                                                   subtype:8
                                                     data1:data1
                                                     data2:-1];
                 CGEventRef cev = [ev CGEvent];
-                if (cev) CGEventPost(kCGSessionEventTap, cev);
+                if (cev) CGEventPost(kCGHIDEventTap, cev);
             };
             send_evt(true);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(18 * NSEC_PER_MSEC)),
@@ -2321,13 +3023,112 @@ private:
         if (!sv.use_gpu_shell) {
             shadow_layer_.hidden = YES;
             glow_layer_.hidden = YES;
-            if (glass_view_) glass_view_.hidden = YES;
             shell_layer_.hidden = YES;
-            overlay_layer_.hidden = NO;
+            const float wa = std::max(0.0f, std::min(1.0f, sv.window_alpha));
+            if (glass_view_) {
+                float sy = sv.shadow_pad * 0.25f;
+                if (sy + sv.pill_h > win_h - 2.0f) sy = std::max(0.0f, win_h - sv.pill_h - 2.0f);
+                const float pivot_x = win_w * 0.5f;
+                const float pivot_y = sy + sv.pill_h * 0.5f;
+                const float bx = sv.window_scale_x;
+                const float by = sv.window_scale_y;
+                const float rs = std::min(bx, by);
+                const float yn = sv.window_y_nudge;
+                auto add_xformed_pill = [&](CGMutablePathRef mp, float rx, float ry, float rw, float rh,
+                                            float tl, float tr, float br, float bl) {
+                    float nw = rw * bx;
+                    float nh = rh * by;
+                    float nx = pivot_x + (rx - pivot_x) * bx;
+                    float ny = pivot_y + yn + (ry - pivot_y) * by;
+                    add_flipped_rounded_rect(mp, win_h, nx, ny, nw, nh, tl * rs, tr * rs, br * rs, bl * rs);
+                };
+
+                if (sv.spotlight_compact_circles) {
+                    CGMutablePathRef mp = CGPathCreateMutable();
+                    bool any_vis = false;
+                    for (int i = 0; i < 5; ++i) {
+                        const auto& b = sv.spotlight_bubbles[i];
+                        if (!b.visible || b.alpha <= 0.10f) continue;
+                        add_flipped_rounded_rect(mp, win_h, pivot_x + b.dx, sy + b.dy, b.w, b.h,
+                                                 b.r, b.r, b.r, b.r);
+                        any_vis = true;
+                    }
+                    if (any_vis) {
+                        glass_view_.hidden = NO;
+                        glass_view_.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+                        glass_view_.material = NSVisualEffectMaterialHUDWindow;
+                        glass_view_.alphaValue = sv.spotlight_bubbles[0].alpha;
+                        glass_view_.frame = CGRectMake(0.0, 0.0, win_w, win_h);
+                        glass_mask_.frame = CGRectMake(0.0, 0.0, win_w, win_h);
+                        glass_mask_.path = mp;
+                        glass_view_.layer.mask = glass_mask_;
+                        glass_view_.layer.cornerRadius = 0.0;
+                        last_glass_light_ = -1;
+                    } else {
+                        glass_view_.hidden = YES;
+                    }
+                    CGPathRelease(mp);
+                } else if ((sv.split_music_bubble || sv.hw_pill_visible || sv.spot_btn_visible) && wa > 0.01f) {
+                    // macOS Compact Multi-Island: real frosted NSVisualEffectMaterialFullScreenUI blur!
+                    float px = (win_w - sv.pill_w) * 0.5f;
+                    CGMutablePathRef mp = CGPathCreateMutable();
+                    float mr = std::min(sv.br, std::min(sv.split_main_w, sv.pill_h) * 0.5f);
+                    float mtl = (sv.tl <= 0.5f) ? 0.0f : mr;
+                    float mtr = (sv.tr <= 0.5f) ? 0.0f : mr;
+                    add_xformed_pill(mp, px + sv.split_main_x, sy, sv.split_main_w, sv.pill_h, mtl, mtr, mr, mr);
+                    if (sv.split_music_bubble) {
+                        float br_c = sv.pill_h * 0.5f;
+                        add_xformed_pill(mp, px + sv.split_music_x, sy, sv.split_bubble_d, sv.pill_h, br_c, br_c, br_c, br_c);
+                    }
+                    if (sv.hw_pill_visible && sv.hw_pill_w >= 32.0f) {
+                        float hr = std::min(sv.br, std::min(sv.hw_pill_w, sv.pill_h) * 0.5f);
+                        float htl = (sv.tl <= 0.5f) ? 0.0f : hr;
+                        float htr = (sv.tr <= 0.5f) ? 0.0f : hr;
+                        add_xformed_pill(mp, px + sv.hw_pill_x, sy, sv.hw_pill_w, sv.pill_h, htl, htr, hr, hr);
+                    }
+                    if (sv.spot_btn_visible) {
+                        float sbr = sv.pill_h * 0.5f;
+                        add_xformed_pill(mp, px + sv.spot_btn_x, sy, sv.spot_btn_d, sv.pill_h, sbr, sbr, sbr, sbr);
+                    }
+                    glass_view_.hidden = NO;
+                    glass_view_.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+                    glass_view_.material = NSVisualEffectMaterialFullScreenUI;
+                    glass_view_.alphaValue = wa;
+                    glass_view_.frame = CGRectMake(0.0, 0.0, win_w, win_h);
+                    glass_mask_.frame = CGRectMake(0.0, 0.0, win_w, win_h);
+                    glass_mask_.path = mp;
+                    CGPathRelease(mp);
+                    glass_view_.layer.mask = glass_mask_;
+                    glass_view_.layer.cornerRadius = 0.0;
+                    last_glass_light_ = -1;
+                } else if (sv.mode == IslandMode::QuickMenu && wa > 0.01f) {
+                    float px = (win_w - sv.pill_w) * 0.5f;
+                    CGMutablePathRef mp = CGPathCreateMutable();
+                    float top_x = px + (sv.pill_w - 86.0f) * 0.5f;
+                    float top_r = (sv.top_off <= 0.5f) ? 0.0f : 13.0f;
+                    add_xformed_pill(mp, top_x, sy, 86.0f, 26.0f, top_r, top_r, 13.0f, 13.0f);
+                    add_xformed_pill(mp, px, sy + 36.0f, sv.pill_w, sv.pill_h - 36.0f, 20.0f, 20.0f, 20.0f, 20.0f);
+                    glass_view_.hidden = NO;
+                    glass_view_.appearance = [NSAppearance appearanceNamed:NSAppearanceNameVibrantDark];
+                    glass_view_.material = NSVisualEffectMaterialHUDWindow;
+                    glass_view_.alphaValue = wa;
+                    glass_view_.frame = CGRectMake(0.0, 0.0, win_w, win_h);
+                    glass_mask_.frame = CGRectMake(0.0, 0.0, win_w, win_h);
+                    glass_mask_.path = mp;
+                    CGPathRelease(mp);
+                    glass_view_.layer.mask = glass_mask_;
+                    glass_view_.layer.cornerRadius = 0.0;
+                    last_glass_light_ = -1;
+                } else {
+                    glass_view_.hidden = YES;
+                }
+            }
+            overlay_layer_.hidden = (wa <= 0.005f);
+            overlay_layer_.opacity = wa;
             overlay_layer_.frame = CGRectMake(0, 0, win_w, win_h);
             bool size_mismatch = (std::fabs(overlay_surf_.pt_w - win_w) > 0.5f ||
                                   std::fabs(overlay_surf_.pt_h - win_h) > 0.5f);
-            if (overlay_dirty_ || !overlay_layer_.contents || size_mismatch) {
+            if (!overlay_layer_.hidden && (overlay_dirty_ || !overlay_layer_.contents || size_mismatch)) {
                 CGImageRef img = render_surface(overlay_surf_, win_w, win_h, scale, 0.0f, 0.0f, [&](Canvas& c) {
                     ctrl_->render(c, win_w, win_h);
                 });
@@ -2341,52 +3142,70 @@ private:
             return;
         }
 
+        const float wa = std::max(0.0f, std::min(1.0f, sv.window_alpha));
         overlay_layer_.hidden = YES;
-        shadow_layer_.hidden = NO;
-        if (glass_view_) glass_view_.hidden = NO;
-        shell_layer_.hidden = NO;
+        shadow_layer_.hidden = (wa <= 0.005f);
+        if (glass_view_) {
+            glass_view_.hidden = (wa <= 0.005f);
+            glass_view_.alphaValue = wa;
+        }
+        shell_layer_.hidden = (wa <= 0.005f);
+        shadow_layer_.opacity = wa;
+        glow_layer_.opacity = wa;
+        shell_layer_.opacity = wa;
 
         auto snap_px = [&](float v) -> CGFloat {
             return std::round(static_cast<double>(v) * scale) / scale;
         };
         const bool resizing_w = (std::fabs(sv.pill_w - sv.target_w) > 0.25f);
-        CGFloat spw = resizing_w ? (std::round(static_cast<double>(sv.pill_w) * scale * 0.5) * 2.0 / scale)
-                                 : snap_px(sv.pill_w);
-        CGFloat sph = snap_px(sv.pill_h);
-        CGFloat px = snap_px((win_w - static_cast<float>(spw)) * 0.5f);
+        CGFloat base_spw = resizing_w ? (std::round(static_cast<double>(sv.pill_w) * scale * 0.5) * 2.0 / scale)
+                                      : snap_px(sv.pill_w);
+        CGFloat base_sph = snap_px(sv.pill_h);
         float raw_py = sv.shadow_pad * 0.25f;
         if (raw_py + sv.pill_h > win_h - 2.0f) raw_py = std::max(0.0f, win_h - sv.pill_h - 2.0f);
-        CGFloat py = snap_px(raw_py);
+
+        const float bx = sv.window_scale_x;
+        const float by = sv.window_scale_y;
+        const float r_sc = std::min(bx, by);
+        const bool has_bubble_scale = (std::fabs(bx - 1.0f) > 0.001f || std::fabs(by - 1.0f) > 0.001f);
+        CGFloat spw = std::max<CGFloat>(2.0, snap_px(static_cast<float>(base_spw) * bx));
+        CGFloat sph = std::max<CGFloat>(2.0, snap_px(static_cast<float>(base_sph) * by));
+        CGFloat px = snap_px((win_w - static_cast<float>(spw)) * 0.5f);
+        CGFloat py = snap_px(raw_py + (static_cast<float>(base_sph) - static_cast<float>(sph)) * 0.5f + sv.window_y_nudge);
         CGRect pill_fr = CGRectMake(px, py, spw, sph);
+        const float s_tl = sv.tl * r_sc;
+        const float s_tr = sv.tr * r_sc;
+        const float s_br = sv.br * r_sc;
+        const float s_bl = sv.bl * r_sc;
         view_.targetPillRect = NSMakeRect((win_w - sv.target_w) * 0.5f, raw_py, sv.target_w, sv.target_h);
 
         float sh_t = std::max(0.32f, std::min(1.0f, (sv.pill_h - 20.0f) / 60.0f));
-        shadow_layer_.hidden = NO;
+        shadow_layer_.hidden = (wa <= 0.005f);
         shadow_layer_.frame = pill_fr;
         if (std::fabs(last_sh_w_ - static_cast<float>(spw)) > 0.05f ||
             std::fabs(last_sh_h_ - static_cast<float>(sph)) > 0.05f ||
-            std::fabs(last_sh_tl_ - sv.tl) > 0.05f ||
-            std::fabs(last_sh_br_ - sv.br) > 0.05f) {
+            std::fabs(last_sh_tl_ - s_tl) > 0.05f ||
+            std::fabs(last_sh_br_ - s_br) > 0.05f) {
             CGPathRef sp = create_local_rounded_rect_path(
-                CGRectMake(0, 0, spw, sph), sv.tl, sv.tr, sv.br, sv.bl);
+                CGRectMake(0, 0, spw, sph), s_tl, s_tr, s_br, s_bl);
             shadow_layer_.shadowPath = sp;
             CGPathRelease(sp);
             last_sh_w_ = static_cast<float>(spw);
             last_sh_h_ = static_cast<float>(sph);
-            last_sh_tl_ = sv.tl;
-            last_sh_br_ = sv.br;
+            last_sh_tl_ = s_tl;
+            last_sh_br_ = s_br;
         }
         shadow_layer_.shadowOpacity = sv.shadow_opacity * sh_t;
         shadow_layer_.shadowRadius = 10.0 * sh_t;
         shadow_layer_.shadowOffset = CGSizeMake(0.0, 4.0 * sh_t);
 
-        if (sv.glow_a > 0.01f) {
+        if (sv.glow_a > 0.01f && wa > 0.01f) {
             glow_layer_.hidden = NO;
             glow_layer_.frame = CGRectMake(px - 2.0, py - 1.5, spw + 4.0, sph + 3.5);
-            CGFloat gr = std::min(static_cast<CGFloat>(sv.br + 2.0f),
+            CGFloat gr = std::min(static_cast<CGFloat>(s_br + 2.0f),
                                   std::min(glow_layer_.frame.size.width, glow_layer_.frame.size.height) * 0.5);
             glow_layer_.cornerRadius = gr;
-            if (sv.tl <= 0.5f && sv.tr <= 0.5f) {
+            if (s_tl <= 0.5f && s_tr <= 0.5f) {
                 glow_layer_.maskedCorners = (kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner);
             } else {
                 glow_layer_.maskedCorners =
@@ -2428,11 +3247,14 @@ private:
         grad_layer_.frame = CGRectMake(0, 0, spw, sph);
         sheen_layer_.frame = CGRectMake(0, 0, spw, std::max(10.0, static_cast<double>(sph) * 0.46));
         int want_light = (sv.shell_top.r > 0.55f) ? 1 : 0;
-        if (want_light != last_glass_light_) {
-            last_glass_light_ = want_light;
+        int want_mat = want_light ? 2 : (sv.mode == IslandMode::Idle ? 1 : 0);
+        if (want_mat != last_glass_light_) {
+            last_glass_light_ = want_mat;
             if (glass_view_) {
                 glass_view_.appearance = [NSAppearance appearanceNamed:(want_light ? NSAppearanceNameVibrantLight : NSAppearanceNameVibrantDark)];
-                glass_view_.material = want_light ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
+                glass_view_.material = want_light
+                                           ? NSVisualEffectMaterialPopover
+                                           : (want_mat == 1 ? NSVisualEffectMaterialFullScreenUI : NSVisualEffectMaterialHUDWindow);
             }
             CGColorRef s0 = make_cg_color(Color::rgba(255, 255, 255, want_light ? 0.24f : 0.10f));
             CGColorRef s1 = make_cg_color(Color::rgba(255, 255, 255, 0.0f));
@@ -2445,10 +3267,10 @@ private:
         }
         Color rim_col = Color::lerp(sv.border_col, Color::rgba(255, 255, 255, want_light ? 0.85f : 0.56f), 0.38f);
         uint32_t border_rgba = pack_rgba32(rim_col);
-        bool sym = (std::fabs(sv.tl - sv.br) < 0.5f);
+        bool sym = (std::fabs(s_tl - s_br) < 0.5f);
         if (sym) {
             shell_layer_.mask = nil;
-            shell_layer_.cornerRadius = sv.br;
+            shell_layer_.cornerRadius = s_br;
             if (@available(macOS 10.15, *)) {
                 shell_layer_.cornerCurve = kCACornerCurveContinuous;
             }
@@ -2457,7 +3279,7 @@ private:
                  kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner);
             if (glass_view_) {
                 glass_view_.layer.mask = nil;
-                glass_view_.layer.cornerRadius = sv.br;
+                glass_view_.layer.cornerRadius = s_br;
                 if (@available(macOS 10.15, *)) {
                     glass_view_.layer.cornerCurve = kCACornerCurveContinuous;
                 }
@@ -2473,12 +3295,15 @@ private:
             border_shape_.hidden = YES;
         } else {
             CGPathRef mp = create_local_rounded_rect_path(
-                CGRectMake(0, 0, spw, sph), sv.tl, sv.tr, sv.br, sv.bl);
+                CGRectMake(0, 0, spw, sph), s_tl, s_tr, s_br, s_bl);
             shell_mask_.frame = CGRectMake(0, 0, spw, sph);
             shell_mask_.path = mp;
             if (glass_view_) {
+                CGMutablePathRef gmp = CGPathCreateMutable();
+                add_flipped_rounded_rect(gmp, sph, 0, 0, spw, sph, s_tl, s_tr, s_br, s_bl);
                 glass_mask_.frame = CGRectMake(0, 0, spw, sph);
-                glass_mask_.path = mp;
+                glass_mask_.path = gmp;
+                CGPathRelease(gmp);
                 glass_view_.layer.mask = glass_mask_;
                 glass_view_.layer.cornerRadius = 0.0;
             }
@@ -2490,10 +3315,10 @@ private:
             CGRect ir = CGRectInset(CGRectMake(0, 0, spw, sph), 0.5, 0.5);
             CGPathRef bp = create_local_rounded_rect_path(
                 ir,
-                std::max(0.0f, sv.tl - 0.5f),
-                std::max(0.0f, sv.tr - 0.5f),
-                std::max(0.5f, sv.br - 0.5f),
-                std::max(0.5f, sv.bl - 0.5f));
+                std::max(0.0f, s_tl - 0.5f),
+                std::max(0.0f, s_tr - 0.5f),
+                std::max(0.5f, s_br - 0.5f),
+                std::max(0.5f, s_bl - 0.5f));
             border_shape_.frame = CGRectMake(0, 0, spw, sph);
             border_shape_.path = bp;
             CGPathRelease(bp);
@@ -2526,7 +3351,12 @@ private:
                 expanded_dirty_ = false;
             }
         }
-        if (sv.slide_from_top) {
+        content_layer_.transform = CATransform3DIdentity;
+        if (has_bubble_scale) {
+            content_layer_.frame = CGRectMake((static_cast<float>(spw) - tw) * 0.5f,
+                                              (static_cast<float>(sph) - th) * 0.5f, tw, th);
+            content_layer_.transform = CATransform3DMakeScale(bx, by, 1.0);
+        } else if (sv.slide_from_top) {
             content_layer_.frame = CGRectMake(snap_px((static_cast<float>(spw) - tw) * 0.5f),
                                               snap_px(static_cast<float>(sph) - th), tw, th);
         } else {
@@ -2538,7 +3368,8 @@ private:
             content_layer_.frame = CGRectMake(snap_px(static_cast<float>(spw - dw) * 0.5f), 0.0, dw, dh);
         }
         float c_op = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert ||
-                      sv.mode == IslandMode::UpdateAlert) ? 0.0f : sv.content_fade;
+                      sv.mode == IslandMode::UpdateAlert || sv.mode == IslandMode::Spotlight)
+                         ? 0.0f : sv.content_fade;
         content_layer_.opacity = c_op;
         content_layer_.hidden = (c_op <= 0.005f || !content_layer_.contents);
 
@@ -2562,15 +3393,22 @@ private:
                 idle_dirty_ = false;
             }
         }
-        eye_layer_.frame = CGRectMake(snap_px((static_cast<float>(spw) - iw) * 0.5f), 0.0, iw, ih);
+        eye_layer_.transform = CATransform3DIdentity;
+        if (has_bubble_scale) {
+            eye_layer_.frame = CGRectMake((static_cast<float>(spw) - iw) * 0.5f,
+                                          (static_cast<float>(sph) - ih) * 0.5f, iw, ih);
+            eye_layer_.transform = CATransform3DMakeScale(bx, by, 1.0);
+        } else {
+            eye_layer_.frame = CGRectMake(snap_px((static_cast<float>(spw) - iw) * 0.5f), 0.0, iw, ih);
+        }
         eye_layer_.opacity = sv.eye_fade;
         eye_layer_.hidden = (sv.eye_fade <= 0.005f || !eye_layer_.contents);
 
-        // Drop target / mail alert sublayer
+        // Drop target / mail alert / update alert / expanded spotlight sublayer
         float dw = sv.target_w;
         float dh = sv.target_h;
         bool is_transient = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert ||
-                             sv.mode == IslandMode::UpdateAlert);
+                             sv.mode == IslandMode::UpdateAlert || sv.mode == IslandMode::Spotlight);
         if (is_transient && win_w >= dw - 0.5f && win_h >= dh - 0.5f) {
             bool drop_size_changed = (std::fabs(drop_surf_.pt_w - dw) > 0.5f ||
                                       std::fabs(drop_surf_.pt_h - dh) > 0.5f);
@@ -2589,7 +3427,14 @@ private:
                 drop_dirty_ = false;
             }
         }
-        drop_layer_.frame = CGRectMake((sv.pill_w - dw) * 0.5f, 0.0, dw, dh);
+        drop_layer_.transform = CATransform3DIdentity;
+        if (has_bubble_scale) {
+            drop_layer_.frame = CGRectMake((static_cast<float>(spw) - dw) * 0.5f,
+                                           (static_cast<float>(sph) - dh) * 0.5f, dw, dh);
+            drop_layer_.transform = CATransform3DMakeScale(bx, by, 1.0);
+        } else {
+            drop_layer_.frame = CGRectMake((static_cast<float>(spw) - dw) * 0.5f, 0.0, dw, dh);
+        }
         float d_op = is_transient ? sv.content_fade : 0.0f;
         drop_layer_.opacity = d_op;
         drop_layer_.hidden = (d_op <= 0.005f || !drop_layer_.contents);
@@ -2697,9 +3542,18 @@ private:
     std::mutex media_mu_;
     std::string last_player_;
     std::string last_bundle_id_;
+    MediaInfo dnc_media_;
+    std::string dnc_bid_;
+    double dnc_ts_ = 0.0;
+    double last_mr_elapsed_ = 0.0;
+    double last_mr_duration_ = 0.0;
+    std::atomic<bool> mr_working_{false};
+    std::atomic<int> mr_fail_count_{0};
+    std::atomic<double> mr_next_probe_ts_{0.0};
+    dispatch_queue_t mr_queue_ = nil;
     EventHandlerRef event_handler_ref_ = nullptr;
     std::vector<EventHotKeyRef> hotkey_refs_;
-    bool hotkey_ok_[6] = {false, false, false, false, false, false};
+    bool hotkey_ok_[kHotkeyCount + 1] = {};
     std::atomic<bool> media_query_inflight_{false};
     std::atomic<bool> picking_file_{false};
     std::atomic<bool> online_{true};
@@ -2730,7 +3584,7 @@ private:
     if (r.size.height <= 10.0) {
         return NSMakeRect(r.origin.x - 4.0, 0.0, r.size.width + 8.0, NSMaxY(r) + 4.0);
     }
-    if (r.size.height <= 64.0) {
+    if (r.size.height <= 46.0) {
         return NSMakeRect(r.origin.x - 2.0, 0.0, r.size.width + 4.0, NSMaxY(r) + 1.0);
     }
     return NSInsetRect(r, -4.0, -4.0);
@@ -2738,11 +3592,11 @@ private:
 
 - (NSRect)effectiveExitRect {
     NSRect r = self.activePillRect;
-    if (r.size.height <= 64.0 && self.targetPillRect.size.height <= 64.0) {
+    if (r.size.height <= 46.0 && self.targetPillRect.size.height <= 46.0) {
         return [self effectiveHitRect];
     }
     NSRect exitR = r;
-    if (self.targetPillRect.size.height > 64.0) {
+    if (self.targetPillRect.size.height > 46.0) {
         exitR = NSUnionRect(exitR, self.targetPillRect);
     }
     exitR = NSInsetRect(exitR, -14.0, -14.0);
@@ -3031,6 +3885,7 @@ private:
     self.statusItem.button.toolTip = @"Piko Island";
 
     NSMenu* menu = [[NSMenu alloc] init];
+    [menu addItemWithTitle:@"Spotlight Search (Opt+Space)" action:@selector(onSpotlight:) keyEquivalent:@""];
     [menu addItemWithTitle:@"Toggle Island (Ctrl+Opt+Space)" action:@selector(onToggle:) keyEquivalent:@""];
     [menu addItemWithTitle:@"Settings..." action:@selector(onSettings:) keyEquivalent:@","];
     [menu addItemWithTitle:@"Hide / Show (Ctrl+Opt+I)" action:@selector(onHide:) keyEquivalent:@""];
@@ -3053,14 +3908,21 @@ private:
         piko::MediaInfo m;
         m.player = "Spotify";
         _platform->set_last_player("Spotify", "com.spotify.client");
-        NSString* state = u[@"Player State"];
+        id st_obj = u[@"Player State"];
+        NSString* state = [st_obj isKindOfClass:[NSString class]] ? (NSString*)st_obj : @"";
         m.playing = [state isEqualToString:@"Playing"];
-        m.active = ![state isEqualToString:@"Stopped"];
-        if (u[@"Name"]) m.title = [u[@"Name"] UTF8String];
-        if (u[@"Artist"]) m.artist = [u[@"Artist"] UTF8String];
-        if (u[@"Artwork URL"]) m.artwork_url = [u[@"Artwork URL"] UTF8String];
-        if (u[@"Duration"]) m.duration_sec = [u[@"Duration"] doubleValue] / 1000.0;
-        if (u[@"Playback Position"]) m.elapsed_sec = [u[@"Playback Position"] doubleValue];
+        m.active = ![state isEqualToString:@"Stopped"] && state.length > 0;
+        if ([u[@"Name"] isKindOfClass:[NSString class]]) m.title = [(NSString*)u[@"Name"] UTF8String];
+        if ([u[@"Artist"] isKindOfClass:[NSString class]]) m.artist = [(NSString*)u[@"Artist"] UTF8String];
+        if ([u[@"Artwork URL"] isKindOfClass:[NSString class]]) m.artwork_url = [(NSString*)u[@"Artwork URL"] UTF8String];
+        if ([u[@"Duration"] isKindOfClass:[NSNumber class]]) {
+            double raw_d = [(NSNumber*)u[@"Duration"] doubleValue];
+            m.duration_sec = (raw_d > 600.0) ? (raw_d / 1000.0) : raw_d;
+        }
+        if ([u[@"Playback Position"] isKindOfClass:[NSNumber class]]) {
+            m.elapsed_sec = std::max(0.0, [(NSNumber*)u[@"Playback Position"] doubleValue]);
+        }
+        _platform->record_dnc_media(m, "com.spotify.client");
         _ctrl->on_media_update(m);
     }];
     [dnc addObserverForName:@"com.apple.Music.playerInfo"
@@ -3072,13 +3934,19 @@ private:
         piko::MediaInfo m;
         m.player = "Music";
         _platform->set_last_player("Music", "com.apple.Music");
-        NSString* state = u[@"Player State"];
+        id st_obj = u[@"Player State"];
+        NSString* state = [st_obj isKindOfClass:[NSString class]] ? (NSString*)st_obj : @"";
         m.playing = [state isEqualToString:@"Playing"];
-        m.active = ![state isEqualToString:@"Stopped"];
-        if (u[@"Name"]) m.title = [u[@"Name"] UTF8String];
-        if (u[@"Artist"]) m.artist = [u[@"Artist"] UTF8String];
-        if (u[@"Total Time"]) m.duration_sec = [u[@"Total Time"] doubleValue] / 1000.0;
-        if (u[@"Playback Position"]) m.elapsed_sec = [u[@"Playback Position"] doubleValue];
+        m.active = ![state isEqualToString:@"Stopped"] && state.length > 0;
+        if ([u[@"Name"] isKindOfClass:[NSString class]]) m.title = [(NSString*)u[@"Name"] UTF8String];
+        if ([u[@"Artist"] isKindOfClass:[NSString class]]) m.artist = [(NSString*)u[@"Artist"] UTF8String];
+        if ([u[@"Total Time"] isKindOfClass:[NSNumber class]]) {
+            m.duration_sec = [(NSNumber*)u[@"Total Time"] doubleValue] / 1000.0;
+        }
+        if ([u[@"Playback Position"] isKindOfClass:[NSNumber class]]) {
+            m.elapsed_sec = std::max(0.0, [(NSNumber*)u[@"Playback Position"] doubleValue]);
+        }
+        _platform->record_dnc_media(m, "com.apple.Music");
         _ctrl->on_media_update(m);
     }];
 }
@@ -3279,6 +4147,7 @@ private:
     }
 }
 
+- (void)onSpotlight:(id)sender { (void)sender; if (_ctrl) _ctrl->toggle_spotlight(); }
 - (void)onToggle:(id)sender { (void)sender; if (_ctrl) _ctrl->toggle_expand(); }
 - (void)onSettings:(id)sender { (void)sender; if (_ctrl) _ctrl->open_settings(); }
 - (void)onHide:(id)sender { (void)sender; if (_ctrl) _ctrl->toggle_hidden(); }

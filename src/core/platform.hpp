@@ -111,7 +111,7 @@ public:
         if (cb) cb(false, "", "Not supported on this platform");
     }
 
-    virtual void update_hotkeys(const HotkeyBinding bindings[5]) {
+    virtual void update_hotkeys(const HotkeyBinding bindings[kHotkeyCount]) {
         (void)bindings;
     }
 
@@ -138,6 +138,8 @@ public:
     virtual uint64_t clipboard_change_count() = 0;
     virtual void open_url(const std::string& url) = 0;
     virtual void reveal_file(const std::string& path) = 0;
+    virtual void open_file_safely(const std::string& path) { reveal_file(path); }
+    virtual void lock_screen() {}
     virtual bool is_fullscreen_app_active() = 0;
     virtual void show_notification(const std::string& title, const std::string& body) = 0;
 

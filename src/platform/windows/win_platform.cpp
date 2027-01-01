@@ -30,6 +30,7 @@
 #include "../../core/json.hpp"
 #include "../../core/platform.hpp"
 #include "../../core/sound_gen.hpp"
+#include "../../core/spotlight.hpp"
 #include "../../core/ui_draw.hpp"
 #include "win_audio.hpp"
 #include "win_comp.hpp"
@@ -72,6 +73,7 @@ constexpr UINT_PTR kSecondTimerId = 2;
 
 enum TrayCmd {
     ID_TRAY_TOGGLE = 1001,
+    ID_TRAY_SPOTLIGHT = 1002,
     ID_TRAY_SETTINGS = 1003,
     ID_TRAY_HIDE = 1004,
     ID_TRAY_QUIT = 1005
@@ -1055,16 +1057,16 @@ public:
     }
 
     void register_hotkeys() {
-        HotkeyBinding defaults[5];
+        HotkeyBinding defaults[kHotkeyCount];
         apply_hotkeys_ui(defaults);
     }
 
-    void update_hotkeys(const HotkeyBinding bindings[5]) override {
+    void update_hotkeys(const HotkeyBinding bindings[kHotkeyCount]) override {
         if (!hwnd_) return;
         if (GetCurrentThreadId() != ui_thread_id_) {
             {
                 std::lock_guard<std::mutex> lock(hotkeys_mu_);
-                for (int i = 0; i < 5; ++i) pending_hotkeys_[i] = bindings[i];
+                for (int i = 0; i < kHotkeyCount; ++i) pending_hotkeys_[i] = bindings[i];
             }
             PostMessageW(hwnd_, WM_PIKO_HOTKEYS, 0, 0);
             return;
@@ -1072,12 +1074,12 @@ public:
         apply_hotkeys_ui(bindings);
     }
 
-    void apply_hotkeys_ui(const HotkeyBinding bindings[5]) {
+    void apply_hotkeys_ui(const HotkeyBinding bindings[kHotkeyCount]) {
         if (!hwnd_) return;
         unregister_hotkeys();
         Settings tmp_s;
-        for (int i = 0; i < 5; ++i) tmp_s.hotkeys[i] = bindings[i];
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < kHotkeyCount; ++i) tmp_s.hotkeys[i] = bindings[i];
+        for (int i = 0; i < kHotkeyCount; ++i) {
             int id = i + 1;
             HotkeyBinding b = effective_hotkey_binding(tmp_s, id, false);
             hotkey_bindings_[i] = b;
@@ -1094,7 +1096,7 @@ public:
 
     void unregister_hotkeys() {
         if (!hwnd_) return;
-        for (int i = 1; i <= 5; ++i) {
+        for (int i = 1; i <= kHotkeyCount; ++i) {
             UnregisterHotKey(hwnd_, i);
         }
     }
@@ -1839,6 +1841,7 @@ public:
         LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
         if (active) {
             SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~WS_EX_NOACTIVATE);
+            BringWindowToTop(hwnd_);
             SetForegroundWindow(hwnd_);
             SetFocus(hwnd_);
         } else {
@@ -1923,6 +1926,37 @@ public:
             SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
             ILFree(pidl);
         }
+    }
+
+    void open_file_safely(const std::string& path) override {
+        if (path.empty()) return;
+        for (unsigned char ch : path) {
+            if (ch < 0x20 || ch == 0x7F) return;
+        }
+        if ((path.size() >= 2 && path[0] == '\\' && path[1] == '\\') ||
+            (path.size() >= 2 && path[0] == '/' && path[1] == '/')) {
+            return;
+        }
+        std::error_code ec;
+        fs::path fp = fs::u8path(path);
+        fs::file_status sst = fs::symlink_status(fp, ec);
+        if (ec || !fs::exists(sst) || fs::is_symlink(sst)) return;
+        DWORD attrs = GetFileAttributesW(fp.wstring().c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+        std::string ext = fp.extension().u8string();
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (is_risky_executable_extension(ext)) {
+            reveal_file(path);
+            return;
+        }
+        std::wstring w = utf8_to_wide(path);
+        if (!w.empty()) {
+            ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    }
+
+    void lock_screen() override {
+        LockWorkStation();
     }
 
     bool is_fullscreen_app_active() override {
@@ -2022,6 +2056,7 @@ public:
                           sv_now.mode == IslandMode::DropTarget ||
                           sv_now.mode == IslandMode::MailAlert ||
                           sv_now.mode == IslandMode::UpdateAlert ||
+                          sv_now.mode == IslandMode::Spotlight ||
                           sv_now.mode == IslandMode::QuickMenu);
         bool prev_has_panel = backdrop_has_panel_;
         ULONGLONG now_ms = GetTickCount64();
@@ -2054,8 +2089,9 @@ public:
                            fg != hwnd_ && fg != last_fg_hwnd_ &&
                            (now_ms - backdrop_panel_exit_ms_) > 450ULL &&
                            (now_ms - last_backdrop_cap_ms_) > 250ULL);
+        bool moved_jump = (was_vis && (std::abs(x - win_x_) > 24 || std::abs(y - win_y_) > 24));
         bool need_cap = (sv_now.mode != IslandMode::Hidden && sv_now.mode != IslandMode::Tucked) &&
-                        (!backdrop_bmp_ || !was_vis || (cur_panel && !prev_has_panel) ||
+                        (!backdrop_bmp_ || !was_vis || moved_jump || (cur_panel && !prev_has_panel) ||
                          (!cur_panel && (!covered || fg_changed)));
 
         if (need_cap) {
@@ -2120,7 +2156,7 @@ public:
         static NetFn fn = []() -> NetFn {
             HMODULE mod = GetModuleHandleW(L"wininet.dll");
             if (!mod) mod = LoadLibraryW(L"wininet.dll");
-            return mod ? reinterpret_cast<NetFn>(GetProcAddress(mod, "InternetGetConnectedState")) : nullptr;
+            return mod ? reinterpret_cast<NetFn>(reinterpret_cast<void*>(GetProcAddress(mod, "InternetGetConnectedState"))) : nullptr;
         }();
         if (!fn) return true;
         DWORD flags = 0;
@@ -2132,7 +2168,7 @@ public:
         if (hwnd_) {
             if (HMODULE u32 = GetModuleHandleW(L"user32.dll")) {
                 using GetDpiFn = UINT(WINAPI*)(HWND);
-                if (auto fn = reinterpret_cast<GetDpiFn>(GetProcAddress(u32, "GetDpiForWindow"))) {
+                if (auto fn = reinterpret_cast<GetDpiFn>(reinterpret_cast<void*>(GetProcAddress(u32, "GetDpiForWindow")))) {
                     UINT d = fn(hwnd_);
                     if (d > 0) sc = static_cast<float>(d) / 96.0f;
                 }
@@ -2145,7 +2181,7 @@ public:
     }
     bool hotkey_bound(HotkeyId id) const override {
         int idx = static_cast<int>(id);
-        return (idx >= 1 && idx <= 5) ? hotkey_ok_[idx] : false;
+        return (idx >= 1 && idx <= kHotkeyCount) ? hotkey_ok_[idx] : false;
     }
 
     bool poll_hwinfo_stats(HardwareStats& out) override {
@@ -2217,10 +2253,10 @@ private:
                 return 0;
             }
             case WM_PIKO_HOTKEYS: {
-                HotkeyBinding hb[5];
+                HotkeyBinding hb[kHotkeyCount];
                 {
                     std::lock_guard<std::mutex> lock(hotkeys_mu_);
-                    for (int i = 0; i < 5; ++i) hb[i] = pending_hotkeys_[i];
+                    for (int i = 0; i < kHotkeyCount; ++i) hb[i] = pending_hotkeys_[i];
                 }
                 apply_hotkeys_ui(hb);
                 return 0;
@@ -2248,7 +2284,7 @@ private:
                         POINT cp {};
                         if (GetCursorPos(&cp) && ScreenToClient(hwnd, &cp)) {
                             Point lp{static_cast<float>(cp.x) / dpi_scale_, static_cast<float>(cp.y) / dpi_scale_};
-                            bool compact = (active_pill_h_ <= 64.0f);
+                            bool compact = (active_pill_h_ <= 46.0f);
                             float pad_x = compact ? 2.0f : 14.0f;
                             float pad_top = compact ? active_pill_y_ : 10.0f;
                             float pad_bot = compact ? ((active_pill_h_ <= 10.0f) ? 4.0f : 2.0f) : 14.0f;
@@ -2262,7 +2298,7 @@ private:
                 }
                 return 0;
             case WM_HOTKEY:
-                if (ctrl_ && !ctrl_->is_recording_hotkey() && wp >= 1 && wp <= 5) {
+                if (ctrl_ && !ctrl_->is_recording_hotkey() && wp >= 1 && wp <= kHotkeyCount) {
                     ctrl_->on_hotkey(static_cast<HotkeyId>(wp));
                 }
                 return 0;
@@ -2270,7 +2306,7 @@ private:
                 POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
                 ScreenToClient(hwnd, &pt);
                 Point p{static_cast<float>(pt.x) / dpi_scale_, static_cast<float>(pt.y) / dpi_scale_};
-                bool compact = (active_pill_h_ <= 64.0f);
+                bool compact = (active_pill_h_ <= 46.0f);
                 float pad_x = compact ? 2.0f : 4.0f;
                 float pad_top = compact ? active_pill_y_ : 4.0f;
                 float pad_bot = compact ? ((active_pill_h_ <= 10.0f) ? 4.0f : 1.0f) : 4.0f;
@@ -2290,7 +2326,7 @@ private:
                         ctrl_->on_mouse_move(p);
                         return 0;
                     }
-                    bool compact = (active_pill_h_ <= 64.0f);
+                    bool compact = (active_pill_h_ <= 46.0f);
                     float pad_x = compact ? 2.0f : 14.0f;
                     float pad_top = compact ? active_pill_y_ : 10.0f;
                     float pad_bot = compact ? ((active_pill_h_ <= 10.0f) ? 4.0f : 2.0f) : 14.0f;
@@ -2389,6 +2425,7 @@ private:
                 if (ctrl_) {
                     switch (LOWORD(wp)) {
                         case ID_TRAY_TOGGLE: ctrl_->toggle_expand(); break;
+                        case ID_TRAY_SPOTLIGHT: ctrl_->toggle_spotlight(); break;
                         case ID_TRAY_SETTINGS: ctrl_->open_settings(); break;
                         case ID_TRAY_HIDE: ctrl_->toggle_hidden(); break;
                         case ID_TRAY_QUIT: DestroyWindow(hwnd); break;
@@ -2441,6 +2478,7 @@ private:
 
     void show_tray_menu() {
         HMENU menu = CreatePopupMenu();
+        AppendMenuW(menu, MF_STRING, ID_TRAY_SPOTLIGHT, L"Spotlight Search (Alt+Space)");
         AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, L"Toggle Island (Alt+Shift+Space)");
         AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, L"Settings...");
         AppendMenuW(menu, MF_STRING, ID_TRAY_HIDE, L"Hide / Show (Alt+Shift+I)");
@@ -3001,7 +3039,8 @@ private:
 
         ShellVisuals sv = ctrl_->shell_visuals();
         const float sc = dpi_scale_;
-        if (sv.mode == IslandMode::Hidden || sv.mode == IslandMode::Tucked) {
+        live_comp_.set_root_opacity(sv.window_alpha);
+        if (sv.mode == IslandMode::Hidden || sv.mode == IslandMode::Tucked || sv.window_alpha <= 0.005f) {
             live_comp_.set_backdrop_hidden();
         } else {
             float px = (logical_w_ - sv.pill_w) * 0.5f;
@@ -3009,36 +3048,65 @@ private:
             if (py + sv.pill_h > logical_h_ - 2.0f) {
                 py = std::max(0.0f, logical_h_ - sv.pill_h - 2.0f);
             }
+            const float pivot_x = logical_w_ * 0.5f;
+            const float pivot_y = py + sv.pill_h * 0.5f;
+            const float bx = sv.window_scale_x;
+            const float by = sv.window_scale_y;
+            const float b_rad_sc = std::min(bx, by);
+            const float yn = sv.window_y_nudge;
+            auto xform_slot = [&](int idx, float rx, float ry, float rw, float rh, float rr, bool ft, bool cb) {
+                float nw = rw * bx;
+                float nh = rh * by;
+                float nx = pivot_x + (rx - pivot_x) * bx;
+                float ny = pivot_y + yn + (ry - pivot_y) * by;
+                live_comp_.set_backdrop_slot(idx, true, nx * sc, ny * sc, nw * sc, nh * sc,
+                                             (rr * b_rad_sc) * sc, ft, cb, 1.0f);
+            };
             if (sv.mode == IslandMode::QuickMenu) {
                 float top_x = px + (sv.pill_w - 86.0f) * 0.5f;
-                live_comp_.set_backdrop_slot(0, true, top_x * sc, py * sc, 86.0f * sc, 26.0f * sc,
-                                             13.0f * sc, flat_top_, true);
-                live_comp_.set_backdrop_slot(1, true, px * sc, (py + 36.0f) * sc, sv.pill_w * sc,
-                                             (sv.pill_h - 36.0f) * sc, 20.0f * sc, false, false);
+                xform_slot(0, top_x, py, 86.0f, 26.0f, 13.0f, flat_top_, true);
+                xform_slot(1, px, py + 36.0f, sv.pill_w, sv.pill_h - 36.0f, 20.0f, false, false);
                 live_comp_.set_backdrop_slot(2, false, 0, 0, 0, 0, 0, false, false);
-            } else if (sv.split_music_bubble || sv.hw_pill_visible) {
+                live_comp_.set_backdrop_slot(3, false, 0, 0, 0, 0, 0, false, false);
+                live_comp_.set_backdrop_slot(4, false, 0, 0, 0, 0, 0, false, false);
+            } else if (sv.spotlight_compact_circles) {
+                for (int i = 0; i < 5; ++i) {
+                    const auto& b = sv.spotlight_bubbles[i];
+                    if (b.visible && b.alpha > 0.01f) {
+                        live_comp_.set_backdrop_slot(
+                            i, true, (pivot_x + b.dx) * sc, (py + b.dy) * sc,
+                            b.w * sc, b.h * sc, b.r * sc, false, false, b.alpha);
+                    } else {
+                        live_comp_.set_backdrop_slot(i, false, 0, 0, 0, 0, 0, false, false);
+                    }
+                }
+            } else if (sv.split_music_bubble || sv.hw_pill_visible || sv.spot_btn_visible) {
                 float mr = std::min(sv.br, std::min(sv.split_main_w, sv.pill_h) * 0.5f);
-                live_comp_.set_backdrop_slot(0, true, (px + sv.split_main_x) * sc, py * sc, sv.split_main_w * sc, sv.pill_h * sc,
-                                             mr * sc, (sv.tl <= 0.5f), true);
+                xform_slot(0, px + sv.split_main_x, py, sv.split_main_w, sv.pill_h, mr, (sv.tl <= 0.5f), true);
                 if (sv.split_music_bubble) {
-                    live_comp_.set_backdrop_slot(1, true, (px + sv.split_music_x) * sc, py * sc, sv.split_bubble_d * sc, sv.pill_h * sc,
-                                                 (sv.pill_h * 0.5f) * sc, false, true);
+                    xform_slot(1, px + sv.split_music_x, py, sv.split_bubble_d, sv.pill_h, sv.pill_h * 0.5f, false, true);
                 } else {
                     live_comp_.set_backdrop_slot(1, false, 0, 0, 0, 0, 0, false, false);
                 }
                 if (sv.hw_pill_visible && sv.hw_pill_w >= 32.0f) {
                     float hr = std::min(sv.br, std::min(sv.hw_pill_w, sv.pill_h) * 0.5f);
-                    live_comp_.set_backdrop_slot(2, true, (px + sv.hw_pill_x) * sc, py * sc, sv.hw_pill_w * sc, sv.pill_h * sc,
-                                                 hr * sc, (sv.tl <= 0.5f), true);
+                    xform_slot(2, px + sv.hw_pill_x, py, sv.hw_pill_w, sv.pill_h, hr, (sv.tl <= 0.5f), true);
                 } else {
                     live_comp_.set_backdrop_slot(2, false, 0, 0, 0, 0, 0, false, false);
                 }
+                if (sv.spot_btn_visible) {
+                    xform_slot(3, px + sv.spot_btn_x, py, sv.spot_btn_d, sv.pill_h, sv.pill_h * 0.5f, false, true);
+                } else {
+                    live_comp_.set_backdrop_slot(3, false, 0, 0, 0, 0, 0, false, false);
+                }
+                live_comp_.set_backdrop_slot(4, false, 0, 0, 0, 0, 0, false, false);
             } else {
                 bool compact = (sv.mode == IslandMode::Idle && sv.pill_h <= sv.idle_h + 16.0f);
-                live_comp_.set_backdrop_slot(0, true, px * sc, py * sc, sv.pill_w * sc, sv.pill_h * sc,
-                                             sv.br * sc, (sv.tl <= 0.5f), compact);
+                xform_slot(0, px, py, sv.pill_w, sv.pill_h, sv.br, (sv.tl <= 0.5f), compact);
                 live_comp_.set_backdrop_slot(1, false, 0, 0, 0, 0, 0, false, false);
                 live_comp_.set_backdrop_slot(2, false, 0, 0, 0, 0, 0, false, false);
+                live_comp_.set_backdrop_slot(3, false, 0, 0, 0, 0, 0, false, false);
+                live_comp_.set_backdrop_slot(4, false, 0, 0, 0, 0, 0, false, false);
             }
         }
 
@@ -3076,54 +3144,90 @@ private:
         dc_rt_->Clear(D2D1::ColorF(0, 0, 0, 0));
         {
             D2DCanvas canvas(d2d_factory_, dc_rt_, dw_factory_, &icon_cache_, &image_cache_, &fmt_cache_);
-            if (backdrop_bmp_ && backdrop_px_w_ > 0 && backdrop_px_h_ > 0) {
-                ShellVisuals sv = ctrl_->shell_visuals();
-                if (sv.mode != IslandMode::Hidden && sv.mode != IslandMode::Tucked) {
-                    float px = (logical_w_ - sv.pill_w) * 0.5f;
-                    float py = active_shadow_pad_ * 0.25f;
-                    if (py + sv.pill_h > logical_h_ - 2.0f) {
-                        py = std::max(0.0f, logical_h_ - sv.pill_h - 2.0f);
-                    }
-                    Rect dst_dip{
-                        static_cast<float>(backdrop_px_x_ - win_x_) / dpi_scale_,
-                        static_cast<float>(backdrop_px_y_ - win_y_) / dpi_scale_,
-                        static_cast<float>(backdrop_px_w_) / dpi_scale_,
-                        static_cast<float>(backdrop_px_h_) / dpi_scale_
-                    };
-                    ID2D1Bitmap* active_bd = (sv.mode == IslandMode::Idle && backdrop_compact_bmp_)
-                                                 ? backdrop_compact_bmp_
-                                                 : backdrop_bmp_;
-                    if (sv.mode == IslandMode::QuickMenu) {
-                        Rect top_pill{px + (sv.pill_w - 86.0f) * 0.5f, py, 86.0f, 26.0f};
-                        float top_rad = flat_top_ ? 0.0f : 13.0f;
-                        canvas.draw_backdrop_bitmap(active_bd, dst_dip, top_pill, top_rad, top_rad, 13.0f, 13.0f);
-                        Rect pop{px, py + 36.0f, sv.pill_w, sv.pill_h - 36.0f};
-                        canvas.draw_backdrop_bitmap(backdrop_bmp_, dst_dip, pop, 20.0f, 20.0f, 20.0f, 20.0f);
-                    } else if (sv.split_music_bubble || sv.hw_pill_visible) {
-                        Rect main_pill{px + sv.split_main_x, py, sv.split_main_w, sv.pill_h};
-                        float mr = std::min(sv.br, std::min(main_pill.w, main_pill.h) * 0.5f);
-                        float mtl = (sv.tl <= 0.5f) ? 0.0f : mr;
-                        float mtr = (sv.tr <= 0.5f) ? 0.0f : mr;
-                        canvas.draw_backdrop_bitmap(active_bd, dst_dip, main_pill, mtl, mtr, mr, mr);
-                        if (sv.split_music_bubble) {
-                            Rect bub{px + sv.split_music_x, py, sv.split_bubble_d, sv.pill_h};
-                            float br_c = sv.pill_h * 0.5f;
-                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, bub, br_c, br_c, br_c, br_c);
+            ShellVisuals sv = ctrl_->shell_visuals();
+            if (sv.window_alpha > 0.005f) {
+                canvas.save();
+                if (sv.window_alpha < 0.999f) canvas.set_alpha(sv.window_alpha);
+                if (backdrop_bmp_ && backdrop_px_w_ > 0 && backdrop_px_h_ > 0) {
+                    if (sv.mode != IslandMode::Hidden && sv.mode != IslandMode::Tucked) {
+                        float px = (logical_w_ - sv.pill_w) * 0.5f;
+                        float py = active_shadow_pad_ * 0.25f;
+                        if (py + sv.pill_h > logical_h_ - 2.0f) {
+                            py = std::max(0.0f, logical_h_ - sv.pill_h - 2.0f);
                         }
-                        if (sv.hw_pill_visible && sv.hw_pill_w >= 32.0f) {
-                            Rect hwp{px + sv.hw_pill_x, py, sv.hw_pill_w, sv.pill_h};
-                            float hr = std::min(sv.br, std::min(hwp.w, hwp.h) * 0.5f);
-                            float htl = (sv.tl <= 0.5f) ? 0.0f : hr;
-                            float htr = (sv.tr <= 0.5f) ? 0.0f : hr;
-                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, hwp, htl, htr, hr, hr);
+                        const float pivot_x = logical_w_ * 0.5f;
+                        const float pivot_y = py + sv.pill_h * 0.5f;
+                        const float bx = sv.window_scale_x;
+                        const float by = sv.window_scale_y;
+                        const float yn = sv.window_y_nudge;
+                        auto xrect = [&](Rect r) -> Rect {
+                            return Rect{
+                                pivot_x + (r.x - pivot_x) * bx,
+                                pivot_y + yn + (r.y - pivot_y) * by,
+                                r.w * bx,
+                                r.h * by
+                            };
+                        };
+                        Rect dst_dip{
+                            static_cast<float>(backdrop_px_x_ - win_x_) / dpi_scale_,
+                            static_cast<float>(backdrop_px_y_ - win_y_) / dpi_scale_,
+                            static_cast<float>(backdrop_px_w_) / dpi_scale_,
+                            static_cast<float>(backdrop_px_h_) / dpi_scale_
+                        };
+                        ID2D1Bitmap* active_bd = (sv.mode == IslandMode::Idle && backdrop_compact_bmp_)
+                                                     ? backdrop_compact_bmp_
+                                                     : backdrop_bmp_;
+                        if (sv.mode == IslandMode::QuickMenu) {
+                            Rect top_pill = xrect(Rect{px + (sv.pill_w - 86.0f) * 0.5f, py, 86.0f, 26.0f});
+                            float top_rad = flat_top_ ? 0.0f : (13.0f * std::min(bx, by));
+                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, top_pill, top_rad, top_rad, 13.0f * std::min(bx, by), 13.0f * std::min(bx, by));
+                            Rect pop = xrect(Rect{px, py + 36.0f, sv.pill_w, sv.pill_h - 36.0f});
+                            float pr = 20.0f * std::min(bx, by);
+                            canvas.draw_backdrop_bitmap(backdrop_bmp_, dst_dip, pop, pr, pr, pr, pr);
+                        } else if (sv.spotlight_compact_circles) {
+                            for (int i = 0; i < 5; ++i) {
+                                const auto& b = sv.spotlight_bubbles[i];
+                                if (!b.visible || b.alpha <= 0.01f) continue;
+                                canvas.save();
+                                if (b.alpha < 0.999f) canvas.set_alpha(b.alpha);
+                                canvas.draw_backdrop_bitmap(backdrop_bmp_, dst_dip,
+                                                            Rect{pivot_x + b.dx, py + b.dy, b.w, b.h},
+                                                            b.r, b.r, b.r, b.r);
+                                canvas.restore();
+                            }
+                        } else if (sv.split_music_bubble || sv.hw_pill_visible || sv.spot_btn_visible) {
+                            Rect main_pill = xrect(Rect{px + sv.split_main_x, py, sv.split_main_w, sv.pill_h});
+                            float mr = std::min(sv.br * std::min(bx, by), std::min(main_pill.w, main_pill.h) * 0.5f);
+                            float mtl = (sv.tl <= 0.5f) ? 0.0f : mr;
+                            float mtr = (sv.tr <= 0.5f) ? 0.0f : mr;
+                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, main_pill, mtl, mtr, mr, mr);
+                            if (sv.split_music_bubble) {
+                                Rect bub = xrect(Rect{px + sv.split_music_x, py, sv.split_bubble_d, sv.pill_h});
+                                float br_c = std::min(bub.w, bub.h) * 0.5f;
+                                canvas.draw_backdrop_bitmap(active_bd, dst_dip, bub, br_c, br_c, br_c, br_c);
+                            }
+                            if (sv.hw_pill_visible && sv.hw_pill_w >= 32.0f) {
+                                Rect hwp = xrect(Rect{px + sv.hw_pill_x, py, sv.hw_pill_w, sv.pill_h});
+                                float hr = std::min(sv.br * std::min(bx, by), std::min(hwp.w, hwp.h) * 0.5f);
+                                float htl = (sv.tl <= 0.5f) ? 0.0f : hr;
+                                float htr = (sv.tr <= 0.5f) ? 0.0f : hr;
+                                canvas.draw_backdrop_bitmap(active_bd, dst_dip, hwp, htl, htr, hr, hr);
+                            }
+                            if (sv.spot_btn_visible) {
+                                Rect sb = xrect(Rect{px + sv.spot_btn_x, py, sv.spot_btn_d, sv.pill_h});
+                                float sbr = std::min(sb.w, sb.h) * 0.5f;
+                                canvas.draw_backdrop_bitmap(active_bd, dst_dip, sb, sbr, sbr, sbr, sbr);
+                            }
+                        } else {
+                            Rect pill = xrect(Rect{px, py, sv.pill_w, sv.pill_h});
+                            float rs = std::min(bx, by);
+                            canvas.draw_backdrop_bitmap(active_bd, dst_dip, pill, sv.tl * rs, sv.tr * rs, sv.br * rs, sv.bl * rs);
                         }
-                    } else {
-                        Rect pill{px, py, sv.pill_w, sv.pill_h};
-                        canvas.draw_backdrop_bitmap(active_bd, dst_dip, pill, sv.tl, sv.tr, sv.br, sv.bl);
                     }
                 }
+                ctrl_->render(canvas, logical_w_, logical_h_);
+                canvas.restore();
             }
-            ctrl_->render(canvas, logical_w_, logical_h_);
         }
         dc_rt_->EndDraw();
 
@@ -3398,8 +3502,8 @@ private:
     ID2D1Bitmap* backdrop_bmp_ = nullptr;
     ID2D1Bitmap* backdrop_compact_bmp_ = nullptr;
     std::mutex hotkeys_mu_;
-    HotkeyBinding pending_hotkeys_[5];
-    HotkeyBinding hotkey_bindings_[5];
+    HotkeyBinding pending_hotkeys_[kHotkeyCount];
+    HotkeyBinding hotkey_bindings_[kHotkeyCount];
     std::atomic<uint64_t> gmail_idle_gen_{0};
     std::mutex gmail_idle_mu_;
     HANDLE gmail_idle_proc_ = nullptr;
@@ -3518,7 +3622,7 @@ private:
     std::string cfg_dir_;
     std::string home_dir_;
     std::string exe_path_;
-    bool hotkey_ok_[6] = {false, false, false, false, false, false};
+    bool hotkey_ok_[kHotkeyCount + 1] = {};
 };
 
 } // namespace
@@ -3528,7 +3632,7 @@ int run_platform_app() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
         using SetDpiFn = BOOL(WINAPI*)(HANDLE);
-        auto fn = reinterpret_cast<SetDpiFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        auto fn = reinterpret_cast<SetDpiFn>(reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
         if (fn) fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
     }
 

@@ -5,8 +5,8 @@
 [Setup]
 AppId={{9F2F8A1C-4B6D-4E53-9A2E-7D6C8A1B4201}
 AppName=Piko Island
-AppVersion=5.3
-AppVerName=Piko Island 5.3
+AppVersion=6.0
+AppVerName=Piko Island 6.0
 AppPublisher=Piko Island
 DefaultDirName={autopf}\Piko Island
 DefaultGroupName=Piko Island
@@ -15,7 +15,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\build
-OutputBaseFilename=PikoIsland-Setup-5.3-Windows
+OutputBaseFilename=PikoIsland-Setup-6.0-Windows
 SetupIconFile=..\resources\piko.ico
 UninstallDisplayIcon={app}\piko-island.exe
 Compression=lzma2/max

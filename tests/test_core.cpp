@@ -10,6 +10,7 @@
 #include "../src/core/platform.hpp"
 #include "../src/core/qrcode.hpp"
 #include "../src/core/sound_gen.hpp"
+#include "../src/core/spotlight.hpp"
 #include "../src/core/ui_draw.hpp"
 
 #include <algorithm>
@@ -311,10 +312,10 @@ public:
         if (cb) cb(true, "https://litter.catbox.moe/mock123.txt", "");
     }
     int update_hotkeys_calls = 0;
-    piko::HotkeyBinding last_hotkeys[5];
-    void update_hotkeys(const piko::HotkeyBinding bindings[5]) override {
+    piko::HotkeyBinding last_hotkeys[piko::kHotkeyCount];
+    void update_hotkeys(const piko::HotkeyBinding bindings[piko::kHotkeyCount]) override {
         ++update_hotkeys_calls;
-        for (int i = 0; i < 5; ++i) last_hotkeys[i] = bindings[i];
+        for (int i = 0; i < piko::kHotkeyCount; ++i) last_hotkeys[i] = bindings[i];
     }
     void discover_most_used_apps_async(std::function<void(std::vector<piko::AppEntry>)> cb) override {
         std::vector<piko::AppEntry> demo;
@@ -330,7 +331,8 @@ public:
         if (!mock_picked_file.empty()) cb(true, mock_picked_file);
         else cb(false, "");
     }
-    void launch_application(const std::string&) override {}
+    std::string last_launched_app;
+    void launch_application(const std::string& p) override { last_launched_app = p; }
     bool mock_capture_ok = false;
     void capture_window_at(piko::Point, std::function<void(piko::WindowCaptureResult)> cb) override {
         if (mock_capture_ok) {
@@ -345,7 +347,12 @@ public:
     void set_clipboard_text(const std::string& t) override { clipboard = t; ++clip_seq; }
     uint64_t clipboard_change_count() override { return clip_seq; }
     void open_url(const std::string& u) override { last_opened_url = u; }
-    void reveal_file(const std::string&) override {}
+    std::string last_revealed_file;
+    std::string last_opened_file;
+    int lock_screen_calls = 0;
+    void reveal_file(const std::string& p) override { last_revealed_file = p; }
+    void open_file_safely(const std::string& p) override { last_opened_file = p; }
+    void lock_screen() override { ++lock_screen_calls; }
     bool is_fullscreen_app_active() override { return false; }
     bool ax_trusted = true;
     int ax_prompt_count = 0;
@@ -640,6 +647,7 @@ void test_json_base64_and_parsers() {
 
     sc_s.mode = piko::IslandMode::Idle;
     sc_s.settings.hw_show_island = false;
+    sc_s.settings.show_spotlight_button = false;
     sc_s.settings.top_offset_mode = 1;
     sc_s.settings.idle_scale_x_mode = 1; // 1.5x * 86 = 129
     sc_s.settings.idle_scale_y_mode = 1; // 1.15x * 26 = 29.9 -> round 30
@@ -988,6 +996,9 @@ void test_controller_features_and_hitboxes() {
         piko::Point pt_hg0 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 3);
         ctrl.on_mouse_up(pt_hg0, pt_hg0);
         assert(!ctrl.snapshot().settings.hide_in_games);
+        piko::Point pt_sb0 = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 7);
+        ctrl.on_mouse_up(pt_sb0, pt_sb0);
+        assert(!ctrl.snapshot().settings.show_spotlight_button);
 
         ctrl.toggle_expand();
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
@@ -1030,7 +1041,7 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_key_special(5, true);
         assert(ctrl.snapshot().tray.email_to == "phone@example.com");
 
-        // Music seek controls: -10s, +10s, smooth draggable timeline scrubber + post-drag advance
+        // Music controls: smooth draggable timeline scrubber + post-drag advance (-10s/+10s removed)
         piko::MediaInfo m;
         m.active = true;
         m.playing = true;
@@ -1044,14 +1055,6 @@ void test_controller_features_and_hitboxes() {
         piko::Point pt_mus = render_and_find_hit(ctrl, dc, piko::HitAction::SelectTab, static_cast<int>(piko::ExpandedTab::Music));
         ctrl.on_mouse_up(pt_mus, pt_mus);
         for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
-        piko::Point pt_sb = render_and_find_hit(ctrl, dc, piko::HitAction::MediaSeekBack);
-        ctrl.on_mouse_up(pt_sb, pt_sb);
-        assert(plat.last_seek_delta == -10.0);
-        assert(std::fabs(ctrl.snapshot().media.elapsed_sec - 35.0) < 0.1);
-        piko::Point pt_sf = render_and_find_hit(ctrl, dc, piko::HitAction::MediaSeekForward);
-        ctrl.on_mouse_up(pt_sf, pt_sf);
-        assert(plat.last_seek_delta == 10.0);
-        assert(std::fabs(ctrl.snapshot().media.elapsed_sec - 45.0) < 0.1);
         piko::Point pt_st = render_and_find_hit(ctrl, dc, piko::HitAction::MediaSeekTrack, 0);
         ctrl.on_mouse_down(pt_st);
         ctrl.on_mouse_move(pt_st);
@@ -1258,7 +1261,7 @@ void test_controller_features_and_hitboxes() {
         ctrl.on_mouse_up(pt_mus, pt_mus);
         assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Music);
 
-        // Music tab renders full playback + seek controls (Prev, -10s, Play/Pause, +10s, Next)
+        // Music tab renders clean 3-button transport controls (Prev, Play/Pause, Next — no -10s/+10s)
         std::vector<piko::HitRegion> mhits;
         piko::AppState msnap = ctrl.snapshot();
         float mw = 0, mh = 0, mr = 0;
@@ -1276,9 +1279,36 @@ void test_controller_features_and_hitboxes() {
             if (hr.action == piko::HitAction::MediaSeekBack) has_sb = true;
             if (hr.action == piko::HitAction::MediaSeekForward) has_sf = true;
         }
-        assert(has_prev && has_play && has_next && has_sb && has_sf);
+        assert(has_prev && has_play && has_next && !has_sb && !has_sf);
         assert(msnap.media.title == "Track");
         assert(msnap.media.player == "YouTube");
+    }
+
+    // One-time macOS Accessibility prompt on first launch when untrusted (never repeats on second launch)
+    {
+        fs::path ax_tmp = fs::temp_directory_path() / "piko_macos_ax_once_test";
+        std::error_code ax_ec;
+        fs::remove_all(ax_tmp, ax_ec);
+        fs::create_directories(ax_tmp);
+
+        DummyPlatform ax_plat1;
+        ax_plat1.cfg_dir = ax_tmp.string();
+        ax_plat1.ax_trusted = false;
+        piko::AppController ax_ctrl1(&ax_plat1);
+        ax_ctrl1.init();
+        assert(ax_plat1.ax_prompt_count == 1);
+        assert(ax_ctrl1.snapshot().settings.macos_accessibility_prompted);
+        ax_ctrl1.shutdown();
+
+        DummyPlatform ax_plat2;
+        ax_plat2.cfg_dir = ax_tmp.string();
+        ax_plat2.ax_trusted = false;
+        piko::AppController ax_ctrl2(&ax_plat2);
+        ax_ctrl2.init();
+        assert(ax_plat2.ax_prompt_count == 0);
+        ax_ctrl2.shutdown();
+
+        fs::remove_all(ax_tmp, ax_ec);
     }
 
     // Gemini always uses gemini-3.5-flash-lite for TestAiSettings
@@ -2829,7 +2859,7 @@ void test_v6_themes_minimal_clock_and_hwinfo() {
         anim_s.height_spring.snap(260.0f);
         anim_s.radius_spring.snap(26.0f);
         auto sv_col = piko::compute_shell_visuals(anim_s, 840.0f, 440.0f, 28.0f);
-        assert(!sv_col.hw_pill_visible && !sv_col.split_music_bubble);
+        assert(!sv_col.hw_pill_visible && !sv_col.split_music_bubble && !sv_col.spot_btn_visible);
         assert(sv_col.eye_fade == 0.0f);
 
         // (2) Early expand from Idle MUST keep content_fade == 0 until pill opens cleanly in height too
@@ -2929,6 +2959,61 @@ void test_update_checker_and_alert() {
     assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
     assert(plat.sound_count == 1);
 
+    // 4. Manual check from Settings > General: UpToDate -> UpdateAvailable -> OpenUpdateRelease -> Offline -> Error
+    ctrl.open_settings();
+    for (int i = 0; i < 90; ++i) ctrl.on_tick(1.0 / 60.0);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+    assert(ctrl.snapshot().active_tab == piko::ExpandedTab::Settings);
+    assert(ctrl.snapshot().settings_tab == piko::SettingsTab::General);
+
+    // 4a. When latest tag matches current version -> status becomes UpToDate and Check button stays rendered
+    plat.next_get_resp = piko::HttpResponse{
+        200,
+        std::string(R"json({"tag_name":"v)json") + piko::kAppVersion + R"json(","name":"Current"})json",
+        ""
+    };
+    ctrl.check_for_updates(true);
+    {
+        auto st = ctrl.snapshot();
+        assert(!st.update.available);
+        assert(st.update.check_state == piko::UpdateCheckState::UpToDate);
+    }
+    piko::Point pt_chk = render_and_find_hit(ctrl, dc, piko::HitAction::CheckForUpdates);
+
+    // 4b. Clicking CheckForUpdates when newer release exists -> switches button to OpenUpdateRelease without closing Settings
+    plat.next_get_resp = piko::HttpResponse{
+        200,
+        R"json({"tag_name":"v9.9","name":"Piko Island v9.9","html_url":"https://github.com/PNGus2450/Piko-Island/releases/tag/v9.9"})json",
+        ""
+    };
+    plat.last_opened_url.clear();
+    ctrl.on_mouse_down(pt_chk);
+    ctrl.on_mouse_up(pt_chk, pt_chk);
+    {
+        auto st = ctrl.snapshot();
+        assert(st.mode == piko::IslandMode::Expanded);
+        assert(st.update.available);
+        assert(st.update.check_state == piko::UpdateCheckState::UpdateAvailable);
+        assert(plat.sound_count == 2);
+    }
+    piko::Point pt_open_rel = render_and_find_hit(ctrl, dc, piko::HitAction::OpenUpdateRelease);
+    ctrl.on_mouse_down(pt_open_rel);
+    ctrl.on_mouse_up(pt_open_rel, pt_open_rel);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Expanded);
+    assert(plat.last_opened_url == "https://github.com/PNGus2450/Piko-Island/releases/tag/v9.9");
+
+    // 4c. Manual check when HTTP error -> Error state
+    plat.next_get_resp = piko::HttpResponse{500, "", "Server error"};
+    ctrl.check_for_updates(true);
+    assert(ctrl.snapshot().update.check_state == piko::UpdateCheckState::Error);
+
+    // 4d. Manual check when offline -> Offline state
+    plat.online = false;
+    ctrl.on_second_tick();
+    ctrl.check_for_updates(true);
+    assert(ctrl.snapshot().update.check_state == piko::UpdateCheckState::Offline);
+    plat.online = true;
+
     // A newer tag when quiet_mode == true must NOT pop or play sound
     ctrl.on_mouse_leave();
     {
@@ -2954,6 +3039,351 @@ void test_update_checker_and_alert() {
     fs::remove_all(tmp, ec);
 }
 
+void test_spotlight_engine_and_security() {
+    // 1. Pure C++17 Calculator & Unit Converter tests
+    {
+        std::string ans, det;
+        assert(piko::evaluate_spotlight_math("250 * 1.18", piko::Language::EN, ans, det));
+        assert(ans == "295");
+        assert(piko::evaluate_spotlight_math("sqrt(144) + 8", piko::Language::EN, ans, det));
+        assert(ans == "20");
+        assert(piko::evaluate_spotlight_math("200 + 18%", piko::Language::EN, ans, det));
+        assert(ans == "236");
+        assert(piko::evaluate_spotlight_math("15% of 800", piko::Language::EN, ans, det));
+        assert(ans == "120");
+        assert(piko::evaluate_spotlight_math("25 c to f", piko::Language::EN, ans, det));
+        assert(ans.find("77") != std::string::npos);
+        assert(piko::evaluate_spotlight_math("180 cm to ft", piko::Language::EN, ans, det));
+        assert(ans.find("5.9") != std::string::npos);
+        assert(!piko::evaluate_spotlight_math("10 / 0", piko::Language::EN, ans, det));
+        assert(!piko::evaluate_spotlight_math("hello world", piko::Language::EN, ans, det));
+    }
+
+    // 2. Risky executable & sensitive path guards
+    assert(piko::is_risky_executable_extension(".exe"));
+    assert(piko::is_risky_executable_extension(".bat"));
+    assert(piko::is_risky_executable_extension(".ps1"));
+    assert(piko::is_risky_executable_extension(".sh"));
+    assert(piko::is_risky_executable_extension(".dmg"));
+    assert(piko::is_risky_executable_extension(".lnk"));
+    assert(!piko::is_risky_executable_extension(".pdf"));
+    assert(!piko::is_risky_executable_extension(".txt"));
+    assert(!piko::is_risky_executable_extension(".png"));
+    assert(piko::is_sensitive_segment_name(".ssh"));
+    assert(piko::is_sensitive_segment_name("keychains"));
+    assert(piko::is_sensitive_filename(".env"));
+    assert(piko::is_sensitive_filename("private.pem"));
+    assert(piko::is_sensitive_filename("vault.kdbx"));
+
+    // 3. Sandboxed local file scanner security test
+    fs::path tmp_root = fs::temp_directory_path() / "piko_spotlight_sec_test";
+    fs::path outside_dir = fs::temp_directory_path() / "piko_spotlight_outside_secret";
+    std::error_code ec;
+    fs::remove_all(tmp_root, ec);
+    fs::remove_all(outside_dir, ec);
+    fs::create_directories(tmp_root / "Documents" / "Projects");
+    fs::create_directories(tmp_root / "Documents" / ".ssh");
+    fs::create_directories(tmp_root / "Documents" / "Keychains");
+    fs::create_directories(tmp_root / "Downloads" / "Untrusted.app" / "Contents");
+    fs::create_directories(tmp_root / "AppData" / "Roaming");
+    fs::create_directories(outside_dir);
+
+    piko::write_text_file((tmp_root / "Documents" / "quarterly_report.pdf").string(), "PDFDATA", false);
+    piko::write_text_file((tmp_root / "Documents" / ".env").string(), "SECRET=123", false);
+    piko::write_text_file((tmp_root / "Documents" / "private.pem").string(), "KEY", false);
+    piko::write_text_file((tmp_root / "Documents" / "vault.kdbx").string(), "KDBX", false);
+    piko::write_text_file((tmp_root / "Documents" / "config.json").string(), "{}", false);
+    piko::write_text_file((tmp_root / "Documents" / ".ssh" / "id_rsa").string(), "SSHKEY", false);
+    piko::write_text_file((tmp_root / "Documents" / "Keychains" / "login.keychain-db").string(), "KC", false);
+    piko::write_text_file((tmp_root / "Downloads" / "setup_tool.bat").string(), "echo hi", false);
+    piko::write_text_file((tmp_root / "Downloads" / "Untrusted.app" / "Contents" / "Info.plist").string(), "PLIST", false);
+    piko::write_text_file((tmp_root / "AppData" / "Roaming" / "tokens.txt").string(), "TOK", false);
+    piko::write_text_file((outside_dir / "outside.txt").string(), "OUTSIDE", false);
+
+    // Try creating a symlink escape (may fail without privilege on Windows, test if created)
+    bool symlink_created = false;
+    fs::create_symlink(outside_dir / "outside.txt", tmp_root / "Documents" / "escape_link.txt", ec);
+    if (!ec) symlink_created = true;
+    ec.clear();
+
+    auto scanned = piko::scan_safe_user_files(tmp_root.string());
+    bool found_report = false;
+    bool found_projects = false;
+    bool found_bat = false;
+    bool bat_marked_risky = false;
+    bool found_app_bundle = false;
+    bool app_bundle_risky = false;
+    for (const auto& f : scanned) {
+        assert(f.name != ".env");
+        assert(f.name != "private.pem");
+        assert(f.name != "vault.kdbx");
+        assert(f.name != "config.json");
+        assert(f.name != "id_rsa");
+        assert(f.name != "login.keychain-db");
+        assert(f.name != "tokens.txt");
+        assert(f.name != "escape_link.txt");
+        assert(f.name != "Info.plist");
+        if (f.name == "quarterly_report.pdf") found_report = true;
+        if (f.name == "Projects" && f.is_dir) found_projects = true;
+        if (f.name == "setup_tool.bat") {
+            found_bat = true;
+            bat_marked_risky = f.is_risky_exec;
+        }
+        if (f.name == "Untrusted.app") {
+            found_app_bundle = true;
+            app_bundle_risky = f.is_risky_exec;
+        }
+    }
+    assert(found_report);
+    assert(found_projects);
+    assert(found_bat && bat_marked_risky);
+    assert(found_app_bundle && app_bundle_risky);
+
+    // UTF-8 safe clipboard preview truncation (must never split multi-byte Turkish codepoints)
+    {
+        std::vector<piko::ClipItem> clips;
+        piko::ClipItem ci;
+        ci.text = "Şğüöçıİ Şğüöçıİ Şğüöçıİ Şğüöçıİ Şğüöçıİ Şğüöçıİ Şğüöçıİ Şğüöçıİ Şğüöçıİ";
+        clips.push_back(ci);
+        auto res = piko::build_spotlight_results("", piko::SpotlightScope::Clipboard, piko::Language::TR, false, {}, {}, clips);
+        assert(!res.empty());
+        const std::string& t = res[0].title;
+        assert(t.size() >= 3 && t.substr(t.size() - 3) == "...");
+        // Verify valid UTF-8 byte sequence before "..."
+        size_t body_len = t.size() - 3;
+        size_t i = 0;
+        while (i < body_len) {
+            unsigned char b = static_cast<unsigned char>(t[i]);
+            if (b < 0x80) i += 1;
+            else if ((b & 0xE0) == 0xC0) { assert(i + 1 < body_len); i += 2; }
+            else if ((b & 0xF0) == 0xE0) { assert(i + 2 < body_len); i += 3; }
+            else if ((b & 0xF8) == 0xF0) { assert(i + 3 < body_len); i += 4; }
+            else { assert(false); }
+        }
+    }
+
+    // Boundary validation checks
+    auto roots = piko::safe_spotlight_roots(tmp_root.string());
+    assert(!roots.empty());
+    assert(piko::is_path_within_safe_roots((tmp_root / "Documents" / "quarterly_report.pdf").string(), roots));
+    assert(!piko::is_path_within_safe_roots((outside_dir / "outside.txt").string(), roots));
+    assert(!piko::is_path_within_safe_roots((tmp_root / "Documents" / ".env").string(), roots));
+    assert(!piko::is_path_within_safe_roots((tmp_root / "AppData" / "Roaming" / "tokens.txt").string(), roots));
+    assert(!piko::is_path_within_safe_roots("\\\\evil-host\\share\\payload.exe", roots));
+    assert(!piko::is_path_within_safe_roots((tmp_root / "Documents" / ".." / "AppData" / "Roaming" / "tokens.txt").string(), roots));
+    if (symlink_created) {
+        assert(!piko::is_path_within_safe_roots((tmp_root / "Documents" / "escape_link.txt").string(), roots));
+    }
+
+    // 4. End-to-end AppController Spotlight UI, shortcut, execution & security guard tests
+    fs::path cfg_dir = tmp_root / "piko_cfg";
+    fs::create_directories(cfg_dir);
+    piko::Settings cfg = piko::load_settings(cfg_dir.string());
+    cfg.language_chosen = true;
+    cfg.language = piko::Language::EN;
+    cfg.hotkeys[5] = piko::HotkeyBinding{piko::kModCtrl | piko::kModAlt, 'K'};
+    piko::save_settings(cfg_dir.string(), cfg);
+    {
+        piko::Settings reloaded = piko::load_settings(cfg_dir.string());
+        assert(reloaded.hotkeys[5].mods == (piko::kModCtrl | piko::kModAlt) && reloaded.hotkeys[5].vk == 'K');
+    }
+
+    DummyPlatform plat;
+    plat.cfg_dir = cfg_dir.string();
+    plat.home = tmp_root.string();
+
+    piko::AppController ctrl(&plat);
+    ctrl.init();
+    // Wait briefly for background spotlight index scan to complete
+    for (int w = 0; w < 60; ++w) {
+        if (!ctrl.snapshot().spotlight_indexing) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    assert(!ctrl.snapshot().spotlight_indexing);
+    assert(plat.last_hotkeys[5].vk == 'K');
+
+    DummyCanvas dc;
+
+    // 4a. Trigger ToggleSpotlight hotkey -> Stage 1 TopRetracting -> Stage 2 Photo 1 liquid bubble bloom!
+    auto settle_ticks = [&](int n = 45) {
+        for (int i = 0; i < n; ++i) ctrl.on_tick(1.0 / 60.0);
+    };
+    ctrl.on_hotkey(piko::HotkeyId::ToggleSpotlight);
+    {
+        auto st = ctrl.snapshot();
+        assert(st.spotlight_phase == piko::SpotlightPhase::TopRetracting);
+        assert(st.mode == piko::IslandMode::Idle);
+        ctrl.on_tick(0.06); // mid-retract
+        auto sv_mid = ctrl.shell_visuals();
+        assert(sv_mid.window_scale_x < 0.95f && sv_mid.window_scale_y < 0.95f);
+        assert(sv_mid.window_y_nudge < -1.0f);
+        assert(sv_mid.window_alpha < 0.95f);
+    }
+    settle_ticks(45);
+    {
+        auto st = ctrl.snapshot();
+        assert(st.mode == piko::IslandMode::Spotlight);
+        assert(st.spotlight_phase == piko::SpotlightPhase::SpotlightOpen);
+        auto sv = ctrl.shell_visuals();
+        assert(sv.spotlight_compact_circles);
+        assert(!sv.use_gpu_shell);
+        assert(std::fabs(sv.target_w - 682.0f) < 1.0f);
+        assert(std::fabs(sv.target_h - 52.0f) < 1.0f);
+        for (int i = 0; i < 5; ++i) {
+            assert(sv.spotlight_bubbles[i].visible && sv.spotlight_bubbles[i].alpha > 0.98f);
+        }
+    }
+
+    // Click Files scope circle (param = 2) -> expands to Photo 2 panel
+    piko::Point pt_files = render_and_find_hit(ctrl, dc, piko::HitAction::SpotlightSelectScope, 2);
+    ctrl.on_mouse_down(pt_files);
+    ctrl.on_mouse_up(pt_files, pt_files);
+    settle_ticks(60);
+    {
+        auto st = ctrl.snapshot();
+        assert(st.mode == piko::IslandMode::Spotlight);
+        assert(st.spotlight_scope == piko::SpotlightScope::Files);
+        auto sv = ctrl.shell_visuals();
+        assert(!sv.spotlight_compact_circles);
+        assert(sv.use_gpu_shell);
+        assert(std::fabs(sv.target_w - 660.0f) < 1.0f);
+        assert(sv.target_h > 180.0f);
+    }
+
+    // Switch back to All via Tab cycling (Files -> Actions -> Clips -> All)
+    ctrl.on_key_special(4, false); // Actions
+    ctrl.on_key_special(4, false); // Clips
+    ctrl.on_key_special(4, false); // All
+    assert(ctrl.snapshot().spotlight_scope == piko::SpotlightScope::All);
+
+    // 4b. Instant math calculation + Enter copies result and smoothly closes Spotlight -> TopReemerging -> Idle
+    for (char ch : std::string("250 * 1.18")) ctrl.on_key_char(std::string(1, ch));
+    {
+        auto st = ctrl.snapshot();
+        assert(!st.spotlight_results.empty());
+        assert(st.spotlight_results[0].kind == piko::SpotlightItemKind::Calculator);
+        assert(st.spotlight_results[0].title == "= 295");
+        assert(st.spotlight_results[0].payload == "295");
+    }
+    ctrl.on_key_special(2, false); // Enter
+    assert(plat.clipboard == "295");
+    assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::SpotlightClosing);
+    settle_ticks(12); // finishes SpotlightClosing -> enters TopReemerging
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::TopReemerging);
+    settle_ticks(50);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::None);
+
+    // 4c. Typing during TopRetracting immediately promotes to Spotlight (zero lost keystrokes!)
+    //     Risky executable file in Downloads -> Enter MUST reveal_file, NEVER open_file_safely!
+    ctrl.toggle_spotlight();
+    assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::TopRetracting);
+    plat.last_opened_file.clear();
+    plat.last_revealed_file.clear();
+    for (char ch : std::string("setup_tool.bat")) ctrl.on_key_char(std::string(1, ch));
+    {
+        auto st = ctrl.snapshot();
+        assert(st.mode == piko::IslandMode::Spotlight);
+        assert(!st.spotlight_results.empty());
+        assert(st.spotlight_results[0].kind == piko::SpotlightItemKind::File);
+        assert(st.spotlight_results[0].is_risky_exec);
+    }
+    ctrl.on_key_special(2, false); // Enter
+    assert(plat.last_opened_file.empty());
+    assert(plat.last_revealed_file.find("setup_tool.bat") != std::string::npos);
+    settle_ticks(60);
+
+    // 4d. Safe PDF in Documents -> Enter calls open_file_safely; Ctrl+Enter calls reveal_file
+    ctrl.toggle_spotlight();
+    plat.last_opened_file.clear();
+    plat.last_revealed_file.clear();
+    for (char ch : std::string("quarterly_report.pdf")) ctrl.on_key_char(std::string(1, ch));
+    ctrl.on_key_special(2, false); // Enter -> open_file_safely
+    assert(plat.last_opened_file.find("quarterly_report.pdf") != std::string::npos);
+    settle_ticks(60);
+
+    ctrl.toggle_spotlight();
+    plat.last_opened_file.clear();
+    plat.last_revealed_file.clear();
+    for (char ch : std::string("quarterly_report.pdf")) ctrl.on_key_char(std::string(1, ch));
+    ctrl.on_key_special(2, true); // Ctrl/Cmd+Enter -> reveal_file
+    assert(plat.last_opened_file.empty());
+    assert(plat.last_revealed_file.find("quarterly_report.pdf") != std::string::npos);
+    settle_ticks(60);
+
+    // 4e. Web search bang ("g piko") -> safe HTTPS search URL
+    ctrl.toggle_spotlight();
+    plat.last_opened_url.clear();
+    for (char ch : std::string("g piko")) ctrl.on_key_char(std::string(1, ch));
+    ctrl.on_key_special(2, false);
+    assert(plat.last_opened_url == "https://www.google.com/search?q=piko");
+    settle_ticks(60);
+
+    // 4f. Lock Screen built-in action
+    ctrl.toggle_spotlight();
+    plat.lock_screen_calls = 0;
+    for (char ch : std::string("lock screen")) ctrl.on_key_char(std::string(1, ch));
+    ctrl.on_key_special(2, false);
+    assert(plat.lock_screen_calls == 1);
+    settle_ticks(60);
+
+    // 4g. Esc closes Spotlight smoothly through SpotlightClosing -> TopReemerging -> Idle
+    ctrl.toggle_spotlight();
+    settle_ticks(45);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Spotlight);
+    ctrl.on_key_special(3, false); // Esc
+    assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::SpotlightClosing);
+    settle_ticks(60);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::None);
+
+    // 4h. Right-side compact Spotlight button: visible by default, hover does NOT expand island, click opens Spotlight, Settings toggle hides/shows it
+    {
+        auto st = ctrl.snapshot();
+        assert(st.settings.show_spotlight_button);
+        auto sv = ctrl.shell_visuals();
+        assert(sv.spot_btn_visible);
+        assert(std::fabs((sv.spot_btn_x + sv.spot_btn_d) - sv.pill_w) < 1.0f);
+
+        // Hover over Spotlight button with hover_to_expand == true MUST NOT auto-expand the Island
+        piko::Point pt_sbtn = render_and_find_hit(ctrl, dc, piko::HitAction::OpenSpotlight);
+        ctrl.on_mouse_move(pt_sbtn);
+        assert(ctrl.snapshot().hovered_action == piko::HitAction::OpenSpotlight);
+        for (int i = 0; i < 30; ++i) ctrl.on_tick(1.0 / 60.0);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+
+        // Clicking the Spotlight button triggers liquid Spotlight transition!
+        ctrl.on_mouse_down(pt_sbtn);
+        ctrl.on_mouse_up(pt_sbtn, pt_sbtn);
+        assert(ctrl.snapshot().spotlight_phase == piko::SpotlightPhase::TopRetracting);
+        settle_ticks(45);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Spotlight);
+        ctrl.on_key_special(3, false); // Esc
+        settle_ticks(60);
+        assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+
+        // Toggle OFF in Settings -> General (param 7) hides the Spotlight button & persists in config.json
+        float w_with_btn = ctrl.shell_visuals().target_w;
+        ctrl.open_settings();
+        settle_ticks(45);
+        piko::Point pt_sbtog = render_and_find_hit(ctrl, dc, piko::HitAction::ToggleSettingBool, 7);
+        ctrl.on_mouse_down(pt_sbtog);
+        ctrl.on_mouse_up(pt_sbtog, pt_sbtog);
+        assert(!ctrl.snapshot().settings.show_spotlight_button);
+        assert(!piko::load_settings(cfg_dir.string()).show_spotlight_button);
+        ctrl.toggle_expand();
+        settle_ticks(60);
+        auto sv_off = ctrl.shell_visuals();
+        assert(!sv_off.spot_btn_visible);
+        assert(sv_off.target_w < w_with_btn - 20.0f);
+    }
+
+    ctrl.shutdown();
+    fs::remove_all(tmp_root, ec);
+    fs::remove_all(outside_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -2966,6 +3396,7 @@ int main() {
     test_mega_update_features();
     test_v6_themes_minimal_clock_and_hwinfo();
     test_update_checker_and_alert();
+    test_spotlight_engine_and_security();
     std::cout << "All Piko Island v6 core tests passed!\n";
     return 0;
 }

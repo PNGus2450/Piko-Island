@@ -20,6 +20,7 @@ set(PIKO_CORE_SOURCES
     src/core/file_share.cpp
     src/core/i18n.cpp
     src/core/ipc.cpp
+    src/core/spotlight.cpp
     src/core/app.cpp
     src/core/ui_draw.cpp
     src/core/ui_draw_tabs.cpp
@@ -64,6 +65,8 @@ if(APPLE)
         "-framework Network"
         "-framework CoreServices"
         "-framework ApplicationServices"
+        "-framework CoreAudio"
+        "-framework AudioToolbox"
         "-framework UniformTypeIdentifiers"
         "-framework UserNotifications"
         "-framework Security"

@@ -11,9 +11,20 @@ struct DrawMetrics {
     float chat_max_scroll = 0.0f;
     float mail_max_scroll = 0.0f;
     float home_looks_max_scroll = 0.0f;
+    float spotlight_max_scroll = 0.0f;
     bool has_dock_pill = false;
     float dock_pill_x = 0.0f;
     float dock_pill_w = 0.0f;
+};
+
+struct SpotlightBubbleGeom {
+    float dx = 0.0f; // left edge relative to horizontal window center (view_w * 0.5f)
+    float dy = 0.0f; // top edge relative to pill top (py)
+    float w = 0.0f;
+    float h = 0.0f;
+    float r = 26.0f;
+    float alpha = 1.0f;
+    bool visible = false;
 };
 
 struct ShellVisuals {
@@ -41,6 +52,20 @@ struct ShellVisuals {
     bool hw_pill_visible = false;
     float hw_pill_x = 0.0f;
     float hw_pill_w = 0.0f;
+    bool spot_btn_visible = false;
+    float spot_btn_x = 0.0f;
+    float spot_btn_d = 26.0f;
+    bool spotlight_compact_circles = false;
+    float spotlight_bar_w = 440.0f;
+    float spotlight_circle_d = 52.0f;
+    float spotlight_circle_gap = 8.0f;
+    float spotlight_bar_gap = 10.0f;
+    SpotlightBubbleGeom spotlight_bubbles[5];
+    float window_alpha = 1.0f;
+    float window_scale_x = 1.0f;
+    float window_scale_y = 1.0f;
+    float window_y_nudge = 0.0f;
+    float spotlight_panel_fade = 1.0f;
     float env_w = 86.0f;
     float env_h = 26.0f;
     float top_off = 6.0f;
@@ -107,6 +132,13 @@ void draw_island_update_alert_content(
     const AppState& s,
     Rect alert_pill,
     std::vector<HitRegion>* out_hits);
+
+void draw_island_spotlight_content(
+    Canvas& c,
+    const AppState& s,
+    Rect panel,
+    std::vector<HitRegion>* out_hits,
+    DrawMetrics* out_metrics = nullptr);
 
 void draw_island(
     Canvas& c,

@@ -30,6 +30,13 @@ struct TranslationRow {
 };
 
 const TranslationRow kTranslations[] = {
+    // Update Alert
+    {"Update Available", "Güncelleme Mevcut",
+     {"Mise à jour disponible", "Aggiornamento disponibile", "Update verfügbar", "Actualización disponible", "Atualização disponível", "Dostępna aktualizacja", "Доступно обновление", "アップデートがあります", "업데이트 가능", "有可用更新", "有可用更新"}},
+    {"Update ↗", "Güncelle ↗",
+     {"Mettre à jour ↗", "Aggiorna ↗", "Aktualisieren ↗", "Actualizar ↗", "Atualizar ↗", "Aktualizuj ↗", "Обновить ↗", "更新 ↗", "업데이트 ↗", "更新 ↗", "更新 ↗"}},
+    {"Click to download on GitHub", "GitHub'dan indirmek için tıklayın",
+     {"Cliquez pour télécharger sur GitHub", "Clicca per scaricare su GitHub", "Zum Herunterladen auf GitHub klicken", "Haz clic para descargar en GitHub", "Clique para baixar no GitHub", "Kliknij, aby pobrać z GitHub", "Нажмите для загрузки с GitHub", "クリックしてGitHubからダウンロード", "클릭하여 GitHub에서 다운로드", "点击前往 GitHub 下载", "點擊前往 GitHub 下載"}},
     // Connectivity & Global Status
     {"Connect to the internet", "İnternete bağlanın",
      {"Connectez-vous à Internet", "Connettiti a Internet", "Mit dem Internet verbinden", "Conéctate a Internet", "Conecte-se à Internet", "Połącz z internetem", "Подключитесь к сети", "インターネットに接続", "인터넷에 연결하세요", "请连接互联网", "請連接網際網路"}},

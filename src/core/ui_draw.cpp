@@ -1475,10 +1475,11 @@ ShellVisuals compute_shell_visuals(
     v.border_col = tp.shell_border;
     v.glow_a = s.glow_spring.value;
 
-    if (s.mode == IslandMode::DropTarget || s.mode == IslandMode::MailAlert) {
-        float pulse = 0.55f + 0.35f * std::sin(static_cast<float>(s.elapsed_anim_sec) * (s.mode == IslandMode::MailAlert ? 3.2f : 5.0f));
-        v.border_col = Color::lerp(tp.shell_border, white_rim, pulse * (s.mode == IslandMode::MailAlert ? 0.65f : 1.0f));
-        v.glow_a = std::max(v.glow_a, pulse * (s.mode == IslandMode::MailAlert ? 0.55f : 1.0f));
+    if (s.mode == IslandMode::DropTarget || s.mode == IslandMode::MailAlert || s.mode == IslandMode::UpdateAlert) {
+        bool is_notif = (s.mode == IslandMode::MailAlert || s.mode == IslandMode::UpdateAlert);
+        float pulse = 0.55f + 0.35f * std::sin(static_cast<float>(s.elapsed_anim_sec) * (is_notif ? 3.2f : 5.0f));
+        v.border_col = Color::lerp(tp.shell_border, white_rim, pulse * (is_notif ? 0.65f : 1.0f));
+        v.glow_a = std::max(v.glow_a, pulse * (is_notif ? 0.55f : 1.0f));
     } else if (s.mode == IslandMode::Idle && ((s.focus.running || s.stopwatch.running) || idle_music_active(s))) {
         float pulse = 0.35f + 0.25f * std::sin(static_cast<float>(s.elapsed_anim_sec) * 3.8f);
         v.border_col = Color::lerp(tp.shell_border, white_rim, pulse);
@@ -1493,7 +1494,7 @@ ShellVisuals compute_shell_visuals(
     v.bl = r;
     if (v.top_off <= 0.5f &&
         (s.mode == IslandMode::Idle || s.mode == IslandMode::DropTarget ||
-         s.mode == IslandMode::MailAlert || s.mode == IslandMode::Expanded)) {
+         s.mode == IslandMode::MailAlert || s.mode == IslandMode::UpdateAlert || s.mode == IslandMode::Expanded)) {
         v.tl = 0.0f;
         v.tr = 0.0f;
     }
@@ -1517,7 +1518,7 @@ ShellVisuals compute_shell_visuals(
     } else if (s.mode == IslandMode::DropTarget) {
         v.content_fade = std::max(0.0f, std::min(1.0f, (w - 150.0f) / 130.0f));
         v.eye_fade = 0.0f;
-    } else if (s.mode == IslandMode::MailAlert) {
+    } else if (s.mode == IslandMode::MailAlert || s.mode == IslandMode::UpdateAlert) {
         v.content_fade = std::max(0.0f, std::min(1.0f, (w - 170.0f) / 150.0f));
         v.eye_fade = 0.0f;
     } else if (s.mode == IslandMode::Idle) {
@@ -1968,6 +1969,92 @@ void draw_island_mail_alert_content(
     ui::add_hit(out_hits, r_close.inset(-3.0f, -3.0f), HitAction::DismissMailAlert);
 }
 
+void draw_island_update_alert_content(
+    Canvas& c,
+    const AppState& s,
+    Rect alert_pill,
+    std::vector<HitRegion>* out_hits) {
+    ui::ScopedGlassTheme theme_guard(s.settings.glass_theme);
+    if (out_hits) out_hits->clear();
+    Language lang = s.settings.language;
+    ui::ThemePalette tp = ui::resolve_glass_palette();
+    Color white = tp.text;
+    Color muted = tp.muted;
+
+    bool card_hov = (s.hovered_action == HitAction::OpenUpdateAlert);
+    bool close_hov = (s.hovered_action == HitAction::DismissUpdateAlert);
+
+    if (card_hov) {
+        Rect hi = alert_pill.inset(5.0f, 5.0f);
+        float hr = std::max(10.0f, std::min(20.0f, hi.h * 0.35f));
+        c.fill_rounded_rect(hi, hr, hr, hr, hr, Color::rgba(255, 255, 255, 0.055f));
+    }
+
+    // Left frosted circular update medallion + live indicator dot (matches Gmail notification UI)
+    Point ic{alert_pill.x + 36.0f, alert_pill.y + alert_pill.h * 0.5f - 1.0f};
+    c.fill_circle(ic, 20.0f, tp.pill_bg);
+    c.stroke_circle(ic, 20.0f, tp.border_strong, 1.15f);
+    ui::draw_icon_down_arrow(c, {ic.x, ic.y - 1.5f}, 15.0f, white);
+    c.draw_line({ic.x - 6.5f, ic.y + 7.5f}, {ic.x + 6.5f, ic.y + 7.5f}, white, 1.6f);
+    c.fill_circle({ic.x + 13.5f, ic.y - 13.5f}, 4.2f, tp.hi);
+
+    // Top-right close/dismiss button (symmetrical vector cross)
+    Rect r_close{alert_pill.x + alert_pill.w - 32.0f, alert_pill.y + 11.0f, 20.0f, 20.0f};
+    Point cc{r_close.x + 10.0f, r_close.y + 10.0f};
+    c.fill_circle(cc, 10.0f, close_hov ? tp.card_hover : tp.input_bg);
+    c.stroke_circle(cc, 10.0f, close_hov ? tp.border_strong : tp.border, 1.0f);
+    Color xcol = close_hov ? white : muted;
+    const float xr = 3.4f;
+    c.draw_line({cc.x - xr, cc.y - xr}, {cc.x + xr, cc.y + xr}, xcol, 1.45f);
+    c.draw_line({cc.x + xr, cc.y - xr}, {cc.x - xr, cc.y + xr}, xcol, 1.45f);
+
+    // Right "Update ↗" / "Güncelle ↗" pill button
+    Rect r_open{alert_pill.x + alert_pill.w - 98.0f, alert_pill.y + alert_pill.h - 36.0f, 82.0f, 23.0f};
+    ui::draw_pill_btn(c, r_open, ui::tr_text(lang, "Update ↗", "Güncelle ↗"),
+                      card_hov ? tp.pill_active_bg : tp.pill_bg,
+                      card_hov ? Color{0, 0, 0, 0} : tp.border_strong,
+                      card_hov ? tp.pill_active_text : white,
+                      10.0f, FontWeight::SemiBold);
+
+    // Center text block: eyebrow + release title + subtitle
+    float tx = alert_pill.x + 68.0f;
+    float tw_top = alert_pill.w - 110.0f;
+    float tw_body = alert_pill.w - 174.0f;
+
+    std::string eyebrow = ui::tr_text(lang, "Update Available", "Güncelleme Mevcut");
+    if (!s.update.version_tag.empty()) {
+        eyebrow += "  ·  " + s.update.version_tag;
+    }
+    ui::draw_text_vcenter(c, eyebrow, Rect{tx, alert_pill.y + 10.0f, tw_top, 14.0f},
+                          9.8f, FontWeight::SemiBold, false, muted);
+
+    std::string title = s.update.release_title.empty()
+                            ? ("Piko Island " + s.update.version_tag)
+                            : s.update.release_title;
+    ui::draw_text_vcenter(c, title, Rect{tx, alert_pill.y + 26.0f, tw_body, 20.0f},
+                          13.5f, FontWeight::SemiBold, false, white);
+
+    std::string sub = ui::tr_text(lang, "Click to download on GitHub", "GitHub'dan indirmek için tıklayın");
+    ui::draw_text_vcenter(c, sub, Rect{tx, alert_pill.y + 47.0f, tw_body, 18.0f},
+                          11.0f, FontWeight::Regular, false, muted);
+
+    // Bottom hairline countdown bar (pauses cleanly when hovered)
+    float frac = (s.update_alert_duration > 0.05)
+                     ? std::max(0.0f, std::min(1.0f, static_cast<float>(s.update_alert_ttl / s.update_alert_duration)))
+                     : 0.0f;
+    Rect track{alert_pill.x + 24.0f, alert_pill.y + alert_pill.h - 6.0f, alert_pill.w - 48.0f, 2.2f};
+    c.fill_rounded_rect(track, 1.1f, 1.1f, 1.1f, 1.1f, Color::rgba(255, 255, 255, 0.10f));
+    if (frac > 0.01f) {
+        c.fill_rounded_rect(Rect{track.x, track.y, track.w * frac, track.h},
+                            1.1f, 1.1f, 1.1f, 1.1f,
+                            Color::rgba(255, 255, 255, s.hovered ? 0.65f : 0.42f));
+    }
+
+    // Reverse hit-test order: full card first, dismiss '×' last
+    ui::add_hit(out_hits, alert_pill, HitAction::OpenUpdateAlert);
+    ui::add_hit(out_hits, r_close.inset(-3.0f, -3.0f), HitAction::DismissUpdateAlert);
+}
+
 static void draw_hw_mini_island_content(
     Canvas& c,
     const AppState& s,
@@ -2160,6 +2247,12 @@ void draw_island(
         c.save();
         c.set_alpha(fade);
         draw_island_mail_alert_content(c, s, pill, out_hits);
+        c.restore();
+    } else if (s.mode == IslandMode::UpdateAlert && w >= 170.0f && h >= 44.0f) {
+        float fade = std::max(0.0f, std::min(1.0f, (w - 170.0f) / 150.0f));
+        c.save();
+        c.set_alpha(fade);
+        draw_island_update_alert_content(c, s, pill, out_hits);
         c.restore();
     } else if (sv.eye_fade > 0.01f) {
         c.save();

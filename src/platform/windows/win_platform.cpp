@@ -29,6 +29,7 @@
 #include "../../core/ipc.hpp"
 #include "../../core/json.hpp"
 #include "../../core/platform.hpp"
+#include "../../core/sound_gen.hpp"
 #include "../../core/ui_draw.hpp"
 #include "win_audio.hpp"
 #include "win_comp.hpp"
@@ -1129,7 +1130,13 @@ public:
     void request_media_control_permission() override {}
 
     void play_sound(SoundKind kind) override {
-        (void)kind;
+        if (kind != SoundKind::Done && kind != SoundKind::TimerDone) return;
+        static const std::vector<uint8_t> kNotifWav = generate_sound_wav(SoundKind::Done);
+        static const std::vector<uint8_t> kTimerWav = generate_sound_wav(SoundKind::TimerDone);
+        const auto& wav = (kind == SoundKind::TimerDone) ? kTimerWav : kNotifWav;
+        if (!wav.empty()) {
+            PlaySoundW(reinterpret_cast<LPCWSTR>(wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
     }
 
     void media_command(
@@ -2014,6 +2021,7 @@ public:
         bool cur_panel = (sv_now.mode == IslandMode::Expanded ||
                           sv_now.mode == IslandMode::DropTarget ||
                           sv_now.mode == IslandMode::MailAlert ||
+                          sv_now.mode == IslandMode::UpdateAlert ||
                           sv_now.mode == IslandMode::QuickMenu);
         bool prev_has_panel = backdrop_has_panel_;
         ULONGLONG now_ms = GetTickCount64();

@@ -167,6 +167,8 @@ public:
     int sound_count = 0;
     piko::SoundKind last_sound = piko::SoundKind::Click;
 
+    std::string last_get_url;
+    piko::HttpResponse next_get_resp {404, "", "offline"};
     std::string last_post_url;
     std::map<std::string, std::string> last_post_headers;
     std::string last_post_body;
@@ -200,8 +202,9 @@ public:
     }
     bool media_control_trusted() const override { return ax_trusted; }
     void request_media_control_permission() override { ++ax_prompt_count; }
-    void http_get_async(const std::string&, const std::map<std::string, std::string>&, std::function<void(piko::HttpResponse)> cb) override {
-        cb(piko::HttpResponse{404, "", "offline"});
+    void http_get_async(const std::string& url, const std::map<std::string, std::string>&, std::function<void(piko::HttpResponse)> cb) override {
+        last_get_url = url;
+        cb(next_get_resp);
     }
     void http_post_async(
         const std::string& url,
@@ -2192,7 +2195,7 @@ void test_gmail_auto_alert_popup() {
         assert(st.mail_alert_msg.thread_id_hex == "bbb222");
         assert(st.mail_alert_msg.sender_name == "Zeynep Demir");
         assert(st.mail_alert_ttl > 7.0);
-        assert(plat.sound_count == 0);
+        assert(plat.sound_count == 1 && plat.last_sound == piko::SoundKind::Done);
     }
 
     // Geometry target check for MailAlert
@@ -2297,7 +2300,7 @@ void test_mega_update_features() {
     assert(ctrl.snapshot().mode == piko::IslandMode::MailAlert);
     assert(ctrl.snapshot().mail_alert_msg.sender_name == "Instant Sender");
     assert(ctrl.snapshot().mail_alert_msg.subject == "Push Mail via IDLE");
-    assert(plat.sound_count == 0);
+    assert(plat.sound_count == 1 && plat.last_sound == piko::SoundKind::Done);
 
     // 2. Collapsible Language Dropdown in Settings -> General
     ctrl.open_settings();
@@ -2842,6 +2845,115 @@ void test_v6_themes_minimal_clock_and_hwinfo() {
     fs::remove_all(tmp, ec);
 }
 
+void test_update_checker_and_alert() {
+    // 1. Semantic version comparator
+    assert(piko::is_newer_version("v5.4", "5.3"));
+    assert(piko::is_newer_version("v5.3.1", "5.3"));
+    assert(piko::is_newer_version("v5.10", "5.3"));
+    assert(piko::is_newer_version("6.0", "5.3"));
+    assert(!piko::is_newer_version("v5.3", "5.3"));
+    assert(!piko::is_newer_version("v5.3.0", "5.3"));
+    assert(!piko::is_newer_version("v5.2", "5.3"));
+    assert(!piko::is_newer_version("invalid", "5.3"));
+
+    // 2. GitHub Releases JSON parser (rejects draft/prerelease & untrusted external html_url)
+    piko::UpdateInfo uinfo;
+    assert(!piko::parse_github_latest_release(R"json({"tag_name":"v5.4","draft":true})json", "5.3", uinfo));
+    assert(!piko::parse_github_latest_release(R"json({"tag_name":"v5.4","prerelease":true})json", "5.3", uinfo));
+    assert(!piko::parse_github_latest_release(R"json({"tag_name":"v5.3","name":"Same"})json", "5.3", uinfo));
+    assert(piko::parse_github_latest_release(
+        R"json({"tag_name":"v5.4","name":"Piko Island v5.4","html_url":"https://evil.example/payload"})json",
+        "5.3", uinfo));
+    assert(uinfo.available && uinfo.version_tag == "v5.4");
+    assert(uinfo.release_url == "https://github.com/PNGus2450/Piko-Island/releases/latest");
+
+    assert(piko::parse_github_latest_release(
+        R"json({"tag_name":"v5.4","name":"Piko Island v5.4","html_url":"https://github.com/PNGus2450/Piko-Island/releases/tag/v5.4"})json",
+        "5.3", uinfo));
+    assert(uinfo.release_url == "https://github.com/PNGus2450/Piko-Island/releases/tag/v5.4");
+
+    // 3. Live AppController startup update check (4s delay) -> UpdateAlert popup + notification chime + click open + anti-spam
+    fs::path tmp = fs::temp_directory_path() / "piko_update_alert_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp);
+
+    piko::Settings cfg;
+    cfg.language_chosen = true;
+    cfg.language = piko::Language::TR;
+    cfg.weather_enabled = false;
+    cfg.quiet_mode = false;
+    piko::save_settings(tmp.string(), cfg);
+
+    DummyPlatform plat;
+    plat.cfg_dir = tmp.string();
+    plat.next_get_resp = piko::HttpResponse{
+        200,
+        R"json({"tag_name":"v9.9","name":"Piko Island v9.9","html_url":"https://github.com/PNGus2450/Piko-Island/releases/tag/v9.9"})json",
+        ""
+    };
+
+    piko::AppController ctrl(&plat);
+    ctrl.init();
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(plat.sound_count == 0);
+
+    // Trigger 4 startup ticks -> automatically queries GitHub Releases and pops UpdateAlert + plays notification chime
+    for (int i = 0; i < 4; ++i) ctrl.on_second_tick();
+    assert(plat.last_get_url == "https://api.github.com/repos/PNGus2450/Piko-Island/releases/latest");
+    {
+        auto st = ctrl.snapshot();
+        assert(st.mode == piko::IslandMode::UpdateAlert);
+        assert(st.update_alert_active);
+        assert(st.update.version_tag == "v9.9");
+        assert(st.update_alert_ttl > 9.0);
+        assert(plat.sound_count == 1 && plat.last_sound == piko::SoundKind::Done);
+    }
+
+    // Hover pauses countdown; clicking Update card opens GitHub Release URL and collapses cleanly
+    DummyCanvas dc;
+    for (int i = 0; i < 30; ++i) ctrl.on_tick(1.0 / 60.0);
+    piko::Point pt_upd = render_and_find_hit(ctrl, dc, piko::HitAction::OpenUpdateAlert);
+    ctrl.on_mouse_move(pt_upd);
+    double ttl_hov = ctrl.snapshot().update_alert_ttl;
+    for (int i = 0; i < 20; ++i) ctrl.on_tick(0.05);
+    assert(ctrl.snapshot().update_alert_ttl == ttl_hov);
+    ctrl.on_mouse_down(pt_upd);
+    ctrl.on_mouse_up(pt_upd, pt_upd);
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(!ctrl.snapshot().update_alert_active);
+    assert(plat.last_opened_url == "https://github.com/PNGus2450/Piko-Island/releases/tag/v9.9");
+
+    // Re-checking the same version tag must NOT re-pop or replay sound
+    ctrl.check_for_updates();
+    assert(ctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(plat.sound_count == 1);
+
+    // A newer tag when quiet_mode == true must NOT pop or play sound
+    ctrl.on_mouse_leave();
+    {
+        cfg.quiet_mode = true;
+        piko::save_settings(tmp.string(), cfg);
+    }
+    ctrl.shutdown();
+
+    DummyPlatform qplat;
+    qplat.cfg_dir = tmp.string();
+    qplat.next_get_resp = piko::HttpResponse{
+        200,
+        R"json({"tag_name":"v9.9","name":"Piko Island v9.9","html_url":"https://github.com/PNGus2450/Piko-Island/releases/tag/v9.9"})json",
+        ""
+    };
+    piko::AppController qctrl(&qplat);
+    qctrl.init();
+    for (int i = 0; i < 4; ++i) qctrl.on_second_tick();
+    assert(qctrl.snapshot().mode == piko::IslandMode::Idle);
+    assert(qplat.sound_count == 0);
+    qctrl.shutdown();
+
+    fs::remove_all(tmp, ec);
+}
+
 } // namespace
 
 int main() {
@@ -2853,6 +2965,7 @@ int main() {
     test_gmail_auto_alert_popup();
     test_mega_update_features();
     test_v6_themes_minimal_clock_and_hwinfo();
+    test_update_checker_and_alert();
     std::cout << "All Piko Island v6 core tests passed!\n";
     return 0;
 }

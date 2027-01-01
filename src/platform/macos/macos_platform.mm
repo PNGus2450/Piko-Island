@@ -658,7 +658,20 @@ public:
     }
 
     void play_sound(SoundKind kind) override {
-        (void)kind;
+        if (kind != SoundKind::Done && kind != SoundKind::TimerDone) return;
+        NSString* name = (kind == SoundKind::TimerDone) ? @"Hero" : @"Glass";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSSound* snd = [[NSSound soundNamed:name] copy];
+            if (!snd) snd = [[NSSound soundNamed:@"Glass"] copy];
+            if (snd) {
+                if (active_sound_ && active_sound_.isPlaying) {
+                    [active_sound_ stop];
+                }
+                snd.volume = 0.55f;
+                active_sound_ = snd;
+                [snd play];
+            }
+        });
     }
 
     bool get_system_volume(float& out_level, bool& out_muted) override {
@@ -2524,7 +2537,8 @@ private:
             CGFloat dh = snap_px(th * zoom);
             content_layer_.frame = CGRectMake(snap_px(static_cast<float>(spw - dw) * 0.5f), 0.0, dw, dh);
         }
-        float c_op = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert) ? 0.0f : sv.content_fade;
+        float c_op = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert ||
+                      sv.mode == IslandMode::UpdateAlert) ? 0.0f : sv.content_fade;
         content_layer_.opacity = c_op;
         content_layer_.hidden = (c_op <= 0.005f || !content_layer_.contents);
 
@@ -2555,11 +2569,13 @@ private:
         // Drop target / mail alert sublayer
         float dw = sv.target_w;
         float dh = sv.target_h;
-        bool is_transient = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert);
+        bool is_transient = (sv.mode == IslandMode::DropTarget || sv.mode == IslandMode::MailAlert ||
+                             sv.mode == IslandMode::UpdateAlert);
         if (is_transient && win_w >= dw - 0.5f && win_h >= dh - 0.5f) {
             bool drop_size_changed = (std::fabs(drop_surf_.pt_w - dw) > 0.5f ||
                                       std::fabs(drop_surf_.pt_h - dh) > 0.5f);
-            if (drop_dirty_ || !drop_layer_.contents || drop_size_changed || sv.mode == IslandMode::MailAlert) {
+            if (drop_dirty_ || !drop_layer_.contents || drop_size_changed ||
+                sv.mode == IslandMode::MailAlert || sv.mode == IslandMode::UpdateAlert) {
                 float off_x = (win_w - dw) * 0.5f;
                 float off_y = sv.shadow_pad * 0.25f;
                 if (off_y + dh > win_h - 2.0f) off_y = std::max(0.0f, win_h - dh - 2.0f);
@@ -2693,6 +2709,7 @@ private:
     uint64_t prev_cpu_busy_ = 0;
     bool has_prev_cpu_ = false;
     int last_cpu_pct_ = 0;
+    NSSound* active_sound_ = nil;
 };
 
 } // namespace piko

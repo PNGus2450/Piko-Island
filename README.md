@@ -2,7 +2,7 @@
   <img src="assets/cover.png" alt="Piko Island — Dynamic Island for macOS & Windows" width="100%">
 </p>
 
-# Piko Island (v5.2)
+# Piko Island (v5.3)
 
 [English](#english) · [Türkçe](#türkçe)
 
@@ -24,6 +24,7 @@ A lightweight, native **C++17** Dynamic Island desktop assistant for **macOS 12.
 - **Hardware Mini-Island:** Zero-install native system telemetry showing live **CPU %**, **GPU %**, and **GPU °C** (Windows) / **CPU %** (macOS) as a sleek side island.
 - **Piko AI:** Fast streaming **Gemini (`gemini-3.5-flash-lite`)**, OpenAI, and Anthropic chat with up to 8 local chat tabs and optional single-window screenshot Q&A.
 - **Minimal Clock & Productivity:** Focus timer, stopwatch, quick app launcher (`8 / 12 / 16` slots), clipboard history, calendar, 5-day weather forecast, and **13 languages**.
+- **Automatic GitHub Update Alerts & Notification Chime (v5.3):** Checks GitHub Releases at startup and every 2 hours; pops a sleek Dynamic Island alert card with a subtle chime (muted in Quiet Mode) and one-click update link.
 - **Hardened Security (v5.2):** Strict `http://`/`https://` URL allowlist across calendar & platform openers, LAN-interface-scoped QR sharing (never `0.0.0.0`), encrypted credential storage (Windows DPAPI, macOS Keychain, authenticated local sealing), atomic `0600` writes, 128-bit expiring LAN QR tokens, authenticated IPC, Slowloris/connection-cap DoS protection, password-manager clipboard filtering, and explicit confirmation before public third-party QR uploads.
 - **Direct Dock Reordering & Custom Shortcuts:** Drag and drop bottom-dock icons directly to reorder them, and customize any global hotkey interactively from Settings.
 
@@ -31,8 +32,8 @@ A lightweight, native **C++17** Dynamic Island desktop assistant for **macOS 12.
 
 Prebuilt packages are available on [GitHub Releases](https://github.com/PNGus2450/Piko-Island/releases):
 
-- **macOS (`12.0+`, Universal):** Open `PikoIsland-5.2-macOS.dmg` and drag **PikoIsland.app** to **Applications**. *(First launch on macOS 15+: System Settings → Privacy & Security → Open Anyway.)*
-- **Windows (`10/11` x64):** Run `PikoIsland-Setup-5.2-Windows.exe` or portable `piko-island.exe`. *(SmartScreen: More info → Run anyway.)*
+- **macOS (`12.0+`, Universal):** Open `PikoIsland-5.3-macOS.dmg` and drag **PikoIsland.app** to **Applications**. *(First launch on macOS 15+: System Settings → Privacy & Security → Open Anyway.)*
+- **Windows (`10/11` x64):** Run `PikoIsland-Setup-5.3-Windows.exe` or portable `piko-island.exe`. *(SmartScreen: More info → Run anyway.)*
 
 ### Quick Setup
 
@@ -82,6 +83,7 @@ MIT License — see [LICENSE](LICENSE).
 - **Donanım Mini Adası:** Ek yazılım kurmadan yerel sensörlerden canlı **CPU %**, **GPU %** ve **GPU °C** (Windows) / **CPU %** (macOS) değerlerini yan mini adada gösterir.
 - **Piko AI:** Hızlı akışlı **Gemini (`gemini-3.5-flash-lite`)**, OpenAI ve Anthropic sohbeti, 8 sekmeye kadar yerel sohbet geçmişi ve isteğe bağlı pencere ekran görüntüsüyle soru sorma.
 - **Minimal Saat & Üretkenlik:** Sayaç, kronometre, hızlı uygulama başlatıcı (`8 / 12 / 16` yuva), pano geçmişi, takvim, 5 günlük hava durumu ve **13 dil desteği**.
+- **Otomatik GitHub Güncelleme Bildirimi & Bildirim Sesi (v5.3):** Açılışta ve her 2 saatte bir GitHub Releases üzerinden yeni sürüm kontrolü yapar; yeni güncelleme veya yeni e-posta geldiğinde adada şık bildirim kartı ve hafif bildirim sesi çalar *(Sessiz Mod'da susar)*.
 - **Güçlendirilmiş Güvenlik (v5.2):** Takvim ve tüm URL açıcılarında sıkı `http://`/`https://` izin listesi, yalnızca aktif LAN arayüzüne bağlanan QR sunucusu (`0.0.0.0` yok), şifreli kimlik bilgisi saklama (Windows DPAPI, macOS Keychain, doğrulanmış yerel şifreleme), atomik `0600` dosya izinleri, 128-bit süreli LAN QR tokenları, token doğrulamalı IPC, Slowloris DoS koruması, parola yöneticisi pano filtresi ve herkese açık 3. parti QR yüklemeleri öncesi açık onay.
 - **Alt Çubuk Sıralama & Özel Kısayollar:** Alt çubuktaki sıralama düğmesiyle sekmeleri sürükle-bırak ile dilediğin gibi diz; tüm global kısayolları Ayarlar üzerinden üzerine tıklayarak özelleştir.
 
@@ -89,8 +91,8 @@ MIT License — see [LICENSE](LICENSE).
 
 Hazır sürümler [GitHub Releases](https://github.com/PNGus2450/Piko-Island/releases) sayfasında yer alır:
 
-- **macOS (`12.0+`, Universal):** `PikoIsland-5.2-macOS.dmg` dosyasını aç ve **PikoIsland.app** uygulamasını **Uygulamalar**'a sürükle. *(macOS 15+ ilk açılışta: Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç.)*
-- **Windows (`10/11` x64):** `PikoIsland-Setup-5.2-Windows.exe` kurulumunu veya taşınabilir `piko-island.exe` dosyasını çalıştır. *(SmartScreen: Ek bilgi → Yine de çalıştır.)*
+- **macOS (`12.0+`, Universal):** `PikoIsland-5.3-macOS.dmg` dosyasını aç ve **PikoIsland.app** uygulamasını **Uygulamalar**'a sürükle. *(macOS 15+ ilk açılışta: Sistem Ayarları → Gizlilik ve Güvenlik → Yine de Aç.)*
+- **Windows (`10/11` x64):** `PikoIsland-Setup-5.3-Windows.exe` kurulumunu veya taşınabilir `piko-island.exe` dosyasını çalıştır. *(SmartScreen: Ek bilgi → Yine de çalıştır.)*
 
 ### Hızlı Kurulum
 

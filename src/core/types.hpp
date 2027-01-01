@@ -9,6 +9,8 @@
 
 namespace piko {
 
+inline constexpr const char* kAppVersion = "5.3";
+
 struct Color {
     float r = 0.0f;
     float g = 0.0f;
@@ -61,6 +63,7 @@ enum class IslandMode {
     Idle,
     DropTarget,
     MailAlert,
+    UpdateAlert,
     QuickMenu,
     Expanded
 };
@@ -411,6 +414,13 @@ struct MailSummary {
     float max_scroll_y = 0.0f;
 };
 
+struct UpdateInfo {
+    bool available = false;
+    std::string version_tag;
+    std::string release_title;
+    std::string release_url;
+};
+
 inline constexpr int kDockReorderableCount = 10;
 inline constexpr int kDefaultTabOrder[10] = {2, 4, 1, 3, 9, 0, 10, 6, 7, 8};
 
@@ -541,6 +551,8 @@ enum class HitAction {
     OpenMailFilter,
     OpenMailAlert,
     DismissMailAlert,
+    OpenUpdateAlert,
+    DismissUpdateAlert,
     NewMailUrl,
     OpenGmailSettings,
     OpenAppPasswordUrl,

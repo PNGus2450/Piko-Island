@@ -19,7 +19,7 @@ if %errorlevel% neq 0 (
 
 where cl >nul 2>nul
 if %errorlevel%==0 (
-    echo Building Piko Island v5.2 with MSVC cl.exe...
+    echo Building Piko Island v5.3 with MSVC cl.exe...
     set RES_OBJ=
     where rc >nul 2>nul
     if %errorlevel%==0 (
@@ -69,7 +69,7 @@ if %errorlevel%==0 (
 
 where cmake >nul 2>nul
 if %errorlevel%==0 (
-    echo Building Piko Island v5.2 with CMake...
+    echo Building Piko Island v5.3 with CMake...
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     if %errorlevel% neq 0 goto :fail
     cmake --build build --config Release

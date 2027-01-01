@@ -31,7 +31,7 @@ jobs:
           name: PikoIsland-${{ matrix.os }}
           path: |
             build/PikoIsland.app
-            build/PikoIsland-5.2-macOS.dmg
+            build/PikoIsland-5.3-macOS.dmg
 
   windows:
     runs-on: windows-latest
@@ -62,4 +62,4 @@ jobs:
           name: PikoIsland-windows-x64
           path: |
             build/**/piko-island.exe
-            build/PikoIsland-Setup-5.2-Windows.exe
+            build/PikoIsland-Setup-5.3-Windows.exe

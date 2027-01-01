@@ -862,6 +862,61 @@ bool is_likely_secret_clip(const std::string& text) {
     return false;
 }
 
+bool is_newer_version(const std::string& remote_tag, const std::string& current_ver) {
+    auto parse_ver = [](const std::string& raw, int out[3]) -> bool {
+        out[0] = out[1] = out[2] = 0;
+        size_t i = 0;
+        while (i < raw.size() && std::isspace(static_cast<unsigned char>(raw[i]))) ++i;
+        if (i < raw.size() && (raw[i] == 'v' || raw[i] == 'V')) ++i;
+        if (i >= raw.size() || !std::isdigit(static_cast<unsigned char>(raw[i]))) return false;
+        int part = 0;
+        while (i < raw.size() && part < 3) {
+            if (!std::isdigit(static_cast<unsigned char>(raw[i]))) break;
+            int val = 0;
+            while (i < raw.size() && std::isdigit(static_cast<unsigned char>(raw[i]))) {
+                val = val * 10 + (raw[i] - '0');
+                if (val > 99999) val = 99999;
+                ++i;
+            }
+            out[part++] = val;
+            if (i < raw.size() && raw[i] == '.') {
+                ++i;
+            } else {
+                break;
+            }
+        }
+        return part > 0;
+    };
+    int rv[3], cv[3];
+    if (!parse_ver(remote_tag, rv) || !parse_ver(current_ver, cv)) return false;
+    for (int k = 0; k < 3; ++k) {
+        if (rv[k] != cv[k]) return rv[k] > cv[k];
+    }
+    return false;
+}
+
+bool parse_github_latest_release(const std::string& body, const std::string& current_ver, UpdateInfo& out) {
+    out = UpdateInfo{};
+    Json j;
+    if (!Json::parse(body, j) || !j.is_object()) return false;
+    if (j.get("draft").as_bool(false) || j.get("prerelease").as_bool(false)) return false;
+    std::string tag = sanitize_single_line(j.get("tag_name").as_string_or(""), false);
+    if (tag.empty() || !is_newer_version(tag, current_ver)) return false;
+
+    std::string title = sanitize_single_line(j.get("name").as_string_or(""), false);
+    if (title.empty()) title = "Piko Island " + tag;
+    std::string url = sanitize_single_line(j.get("html_url").as_string_or(""), true);
+    static constexpr const char kRepoReleasesPrefix[] = "https://github.com/PNGus2450/Piko-Island/";
+    if (!is_safe_http_url(url) || url.rfind(kRepoReleasesPrefix, 0) != 0) {
+        url = "https://github.com/PNGus2450/Piko-Island/releases/latest";
+    }
+    out.available = true;
+    out.version_tag = std::move(tag);
+    out.release_title = std::move(title);
+    out.release_url = std::move(url);
+    return true;
+}
+
 bool parse_browser_media_tab(
     const std::string& browser,
     const std::string& title,
@@ -1397,6 +1452,7 @@ void compute_target_geometry(const AppState& s, float& out_w, float& out_h, floa
             out_r = 24.0f;
             break;
         case IslandMode::MailAlert:
+        case IslandMode::UpdateAlert:
             out_w = 396.0f;
             out_h = 84.0f;
             out_r = 24.0f;
@@ -2139,6 +2195,32 @@ bool AppController::on_tick(double dt) {
             }
         }
 
+        if (state_.mode == IslandMode::UpdateAlert) {
+            if (state_.update_alert_ttl > 0.0) {
+                if (!state_.hovered) {
+                    state_.update_alert_ttl -= dt;
+                }
+                if (state_.update_alert_ttl <= 0.0) {
+                    state_.update_alert_ttl = 0.0;
+                    state_.update_alert_active = false;
+                    state_.glow_spring.target = 0.0f;
+                    IslandMode back = (state_.pre_update_alert_mode == IslandMode::Tucked)
+                                          ? IslandMode::Tucked
+                                          : IslandMode::Idle;
+                    set_mode_locked(back);
+                    need_sync_bounds = true;
+                    need_redraw = true;
+                } else {
+                    keep_anim = true;
+                    idle_pulse_acc_ += dt;
+                    if (idle_pulse_acc_ >= 0.05) {
+                        idle_pulse_acc_ = 0.0;
+                        need_redraw = true;
+                    }
+                }
+            }
+        }
+
         if (state_.banner_ttl > 0.0) {
             state_.banner_ttl -= dt;
             if (state_.banner_ttl <= 0.0) {
@@ -2345,7 +2427,8 @@ bool AppController::on_tick(double dt) {
             need_redraw = true;
         }
         if (std::fabs(state_.glow_spring.value - prev_gl) > 0.02f &&
-            (state_.mode == IslandMode::Idle || state_.mode == IslandMode::DropTarget || state_.mode == IslandMode::MailAlert)) {
+            (state_.mode == IslandMode::Idle || state_.mode == IslandMode::DropTarget ||
+             state_.mode == IslandMode::MailAlert || state_.mode == IslandMode::UpdateAlert)) {
             need_sync_bounds = true;
         }
         if (geom_settled != was_geom_settled_ || !geom_settled ||
@@ -2396,6 +2479,7 @@ void AppController::on_second_tick() {
     flush_settings_if_dirty();
 
     bool need_notify = false;
+    bool play_timer_chime = false;
     std::string notify_title;
     std::string notify_body;
     bool need_weather = false;
@@ -2403,6 +2487,7 @@ void AppController::on_second_tick() {
     bool need_media_poll = false;
     bool need_gmail_poll = false;
     bool need_apps_poll = false;
+    bool need_update_check = false;
     bool need_redraw = false;
     bool need_anim = false;
     bool need_sync = false;
@@ -2619,6 +2704,7 @@ void AppController::on_second_tick() {
                 need_anim = true;
                 need_redraw = true;
                 need_notify = true;
+                play_timer_chime = !state_.settings.quiet_mode;
                 notify_title = translate_ui(state_.settings.language, "Timer Finished", "Sayaç Tamamlandı");
                 notify_body = translate_ui(state_.settings.language, "Nice work. Time for a quick break.", "Kısa bir mola zamanı.");
             }
@@ -2649,15 +2735,33 @@ void AppController::on_second_tick() {
             }
         }
 
+        if (state_.is_online && !state_.show_language_onboarding && !update_check_inflight_) {
+            if (update_startup_delay_sec_ > 0) {
+                --update_startup_delay_sec_;
+                if (update_startup_delay_sec_ == 0) {
+                    need_update_check = true;
+                    update_tick_acc_ = 0;
+                }
+            } else {
+                ++update_tick_acc_;
+                if (update_tick_acc_ >= 7200) { // Check every 2 hours
+                    update_tick_acc_ = 0;
+                    need_update_check = true;
+                }
+            }
+        }
+
         snap = state_;
     }
 
     if (need_sync) sync_window_bounds(snap);
+    if (play_timer_chime && platform_) platform_->play_sound(SoundKind::TimerDone);
     if (need_notify && platform_) platform_->show_notification(notify_title, notify_body);
     if (need_weather) start_weather_fetch(weather_city);
     if (need_media_poll) refresh_media(false);
     if (need_gmail_poll) refresh_gmail();
     if (need_apps_poll) refresh_apps();
+    if (need_update_check) check_for_updates();
     if (need_anim && platform_) platform_->set_animating(true);
     if (need_redraw && platform_) platform_->request_redraw();
 }
@@ -2811,8 +2915,11 @@ void AppController::render_drop_content(Canvas& canvas, float view_w, float view
         snap = state_;
     }
     AppState drop_s = snap;
-    bool is_alert = (snap.mode == IslandMode::MailAlert);
-    drop_s.mode = is_alert ? IslandMode::MailAlert : IslandMode::DropTarget;
+    bool is_mail_alert = (snap.mode == IslandMode::MailAlert);
+    bool is_update_alert = (snap.mode == IslandMode::UpdateAlert);
+    bool is_alert = is_mail_alert || is_update_alert;
+    drop_s.mode = is_update_alert ? IslandMode::UpdateAlert
+                                  : (is_mail_alert ? IslandMode::MailAlert : IslandMode::DropTarget);
     float dw = is_alert ? 396.0f : 340.0f;
     float dh = is_alert ? 84.0f : 104.0f;
     float dr = 24.0f;
@@ -2821,14 +2928,18 @@ void AppController::render_drop_content(Canvas& canvas, float view_w, float view
     float py = pad * 0.25f;
     if (py + dh > view_h - 2.0f) py = std::max(0.0f, view_h - dh - 2.0f);
     std::vector<HitRegion> hits;
-    if (is_alert) {
+    if (is_update_alert) {
+        draw_island_update_alert_content(canvas, snap, Rect{px, py, dw, dh}, &hits);
+    } else if (is_mail_alert) {
         draw_island_mail_alert_content(canvas, snap, Rect{px, py, dw, dh}, &hits);
     } else {
         draw_island_drop_content(canvas, snap, Rect{px, py, dw, dh}, &hits);
     }
     {
         std::lock_guard<std::mutex> lock(mu_);
-        if (state_.mode == IslandMode::DropTarget || state_.mode == IslandMode::MailAlert) {
+        if (state_.mode == IslandMode::DropTarget ||
+            state_.mode == IslandMode::MailAlert ||
+            state_.mode == IslandMode::UpdateAlert) {
             hit_regions_ = std::move(hits);
         }
     }
@@ -3043,7 +3154,7 @@ void AppController::on_mouse_leave() {
                 state_.eye_x_spring.target = 0.0f;
                 state_.eye_y_spring.target = 0.0f;
                 wake_anim = true;
-            } else if (state_.mode == IslandMode::MailAlert) {
+            } else if (state_.mode == IslandMode::MailAlert || state_.mode == IslandMode::UpdateAlert) {
                 wake_anim = true;
             } else if (state_.settings.hover_to_expand && state_.mode == IslandMode::Expanded && !state_.opened_by_keyboard) {
                 wake_anim = true;
@@ -4307,6 +4418,7 @@ void AppController::refresh_gmail() {
         if (pop_alert) {
             sync_window_bounds(snap);
             if (platform_) {
+                if (!snap.settings.quiet_mode) platform_->play_sound(SoundKind::Done);
                 platform_->set_animating(true);
                 platform_->request_redraw();
             }
@@ -4317,6 +4429,65 @@ void AppController::refresh_gmail() {
             refresh_gmail();
         }
     });
+}
+
+void AppController::check_for_updates() {
+    if (!platform_) return;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!state_.is_online || update_check_inflight_) return;
+        update_check_inflight_ = true;
+    }
+    auto alive = alive_;
+    std::map<std::string, std::string> headers = {
+        {"Accept", "application/vnd.github+json"},
+        {"User-Agent", std::string("Piko-Island/") + kAppVersion}
+    };
+    platform_->http_get_async(
+        "https://api.github.com/repos/PNGus2450/Piko-Island/releases/latest",
+        headers,
+        [this, alive](HttpResponse resp) {
+            if (!alive->load()) return;
+            bool pop_alert = false;
+            AppState snap;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                update_check_inflight_ = false;
+                if (resp.status == 200 && !resp.body.empty()) {
+                    UpdateInfo info;
+                    if (parse_github_latest_release(resp.body, kAppVersion, info)) {
+                        state_.update = info;
+                        bool already_alerted = (last_alerted_update_tag_ == info.version_tag);
+                        if (!already_alerted &&
+                            !state_.settings.quiet_mode &&
+                            !state_.hidden_by_game &&
+                            !state_.show_language_onboarding &&
+                            (state_.mode == IslandMode::Idle || state_.mode == IslandMode::Tucked)) {
+                            last_alerted_update_tag_ = info.version_tag;
+                            state_.pre_update_alert_mode = (state_.mode == IslandMode::Tucked)
+                                                               ? IslandMode::Tucked
+                                                               : IslandMode::Idle;
+                            state_.update_alert_active = true;
+                            state_.update_alert_duration = 10.0;
+                            state_.update_alert_ttl = 10.0;
+                            state_.glow_green_mix = 0.0f;
+                            state_.glow_spring.target = 0.85f;
+                            set_mode_locked(IslandMode::UpdateAlert);
+                            pop_alert = true;
+                            snap = state_;
+                        }
+                    }
+                }
+            }
+            if (pop_alert) {
+                sync_window_bounds(snap);
+                if (platform_) {
+                    if (!snap.settings.quiet_mode) platform_->play_sound(SoundKind::Done);
+                    platform_->set_animating(true);
+                    platform_->request_redraw();
+                }
+            }
+        });
 }
 
 bool AppController::is_recording_hotkey() const {
@@ -4440,6 +4611,7 @@ void AppController::on_gmail_idle_signal(const std::string& raw_fetch) {
     if (pop_alert) {
         sync_window_bounds(snap);
         if (platform_) {
+            if (!snap.settings.quiet_mode) platform_->play_sound(SoundKind::Done);
             platform_->set_animating(true);
             platform_->request_redraw();
         }
@@ -5393,6 +5565,23 @@ void AppController::handle_hit_action(const HitRegion& hit) {
                 state_.mail_alert_ttl = 0.0;
                 state_.glow_spring.target = 0.0f;
                 set_mode_locked(state_.pre_mail_alert_mode == IslandMode::Tucked ? IslandMode::Tucked : IslandMode::Idle);
+                need_sync = true; need_anim = true; need_redraw = true;
+                break;
+            case HitAction::OpenUpdateAlert:
+                open_url_str = is_safe_http_url(state_.update.release_url)
+                                   ? state_.update.release_url
+                                   : "https://github.com/PNGus2450/Piko-Island/releases/latest";
+                state_.update_alert_active = false;
+                state_.update_alert_ttl = 0.0;
+                state_.glow_spring.target = 0.0f;
+                set_mode_locked(state_.pre_update_alert_mode == IslandMode::Tucked ? IslandMode::Tucked : IslandMode::Idle);
+                need_sync = true; need_anim = true; need_redraw = true;
+                break;
+            case HitAction::DismissUpdateAlert:
+                state_.update_alert_active = false;
+                state_.update_alert_ttl = 0.0;
+                state_.glow_spring.target = 0.0f;
+                set_mode_locked(state_.pre_update_alert_mode == IslandMode::Tucked ? IslandMode::Tucked : IslandMode::Idle);
                 need_sync = true; need_anim = true; need_redraw = true;
                 break;
             case HitAction::NewMailUrl:

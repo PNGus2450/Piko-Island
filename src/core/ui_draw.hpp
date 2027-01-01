@@ -102,6 +102,12 @@ void draw_island_mail_alert_content(
     Rect alert_pill,
     std::vector<HitRegion>* out_hits);
 
+void draw_island_update_alert_content(
+    Canvas& c,
+    const AppState& s,
+    Rect alert_pill,
+    std::vector<HitRegion>* out_hits);
+
 void draw_island(
     Canvas& c,
     const AppState& s,

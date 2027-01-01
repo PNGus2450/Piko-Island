@@ -73,6 +73,12 @@ struct AppState {
     IslandMode pre_mail_alert_mode = IslandMode::Idle;
     int mail_alert_extra_count = 0;
 
+    UpdateInfo update;
+    bool update_alert_active = false;
+    double update_alert_ttl = 0.0;
+    double update_alert_duration = 10.0;
+    IslandMode pre_update_alert_mode = IslandMode::Idle;
+
     bool ai_testing = false;
     bool ai_test_ok = false;
     std::string ai_test_status;
@@ -206,6 +212,7 @@ public:
     void refresh_gmail();
     void refresh_apps();
     void refresh_media(bool request_permission);
+    void check_for_updates();
 
     AppState snapshot();
 
@@ -226,6 +233,10 @@ private:
     int media_tick_acc_ = 0;
     int gmail_tick_acc_ = 0;
     int apps_tick_acc_ = 0;
+    int update_tick_acc_ = 0;
+    int update_startup_delay_sec_ = 4;
+    bool update_check_inflight_ = false;
+    std::string last_alerted_update_tag_;
     int64_t last_gmail_fetch_epoch_ = 0;
     bool gmail_baseline_ready_ = false;
     bool gmail_pending_refresh_ = false;
@@ -335,6 +346,8 @@ std::string build_gmail_message_url(const std::string& account_email, const Mail
 bool is_safe_http_url(const std::string& url);
 bool is_safe_open_url(const std::string& url, bool is_macos);
 bool is_likely_secret_clip(const std::string& text);
+bool is_newer_version(const std::string& remote_tag, const std::string& current_ver);
+bool parse_github_latest_release(const std::string& body, const std::string& current_ver, UpdateInfo& out);
 bool parse_browser_media_tab(const std::string& browser, const std::string& title, const std::string& url, MediaInfo& out);
 std::string extract_youtube_video_id(const std::string& url);
 std::string map_gmail_error_message(const std::string& raw, Language lang);
